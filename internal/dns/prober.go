@@ -1,0 +1,351 @@
+// Package dns provides a bounded, public-address DNS prober.
+package dns
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	mdns "github.com/miekg/dns"
+	"golang.org/x/net/publicsuffix"
+)
+
+const (
+	defaultTimeout     = 5 * time.Second
+	defaultConcurrency = 512
+)
+
+var (
+	ErrNXDomain        = errors.New("dns name does not exist")
+	ErrDeadApex        = errors.New("dns apex is known dead")
+	ErrNoPublicAddress = errors.New("no public unicast address")
+)
+
+var DefaultServers = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}
+
+type Config struct {
+	Servers     []string
+	Timeout     time.Duration
+	Concurrency int
+	DNSServers  []string
+}
+
+func DefaultConfig() Config {
+	servers := splitServers(os.Getenv("DNS_SERVERS"))
+	if len(servers) == 0 {
+		servers = splitServers(os.Getenv("DNS_UPSTREAMS"))
+	}
+	if len(servers) == 0 {
+		servers = append([]string(nil), DefaultServers...)
+	}
+	return Config{Servers: servers, Timeout: defaultTimeout, Concurrency: defaultConcurrency}
+}
+
+func NewProber(config Config) (*Prober, error) {
+	if len(config.Servers) == 0 && len(config.DNSServers) > 0 {
+		config.Servers = config.DNSServers
+	}
+	if len(config.Servers) == 0 {
+		config.Servers = DefaultConfig().Servers
+	}
+	if config.Timeout <= 0 {
+		config.Timeout = defaultTimeout
+	}
+	if config.Concurrency <= 0 {
+		config.Concurrency = defaultConcurrency
+	}
+	servers := make([]string, 0, len(config.Servers))
+	for _, server := range config.Servers {
+		normalized, err := normalizeServer(server)
+		if err != nil {
+			return nil, fmt.Errorf("normalize DNS server %q: %w", server, err)
+		}
+		servers = append(servers, normalized)
+	}
+	if len(servers) == 0 {
+		return nil, errors.New("at least one DNS server is required")
+	}
+	return &Prober{servers: servers, timeout: config.Timeout, concurrency: config.Concurrency, deadApex: make(map[string]struct{})}, nil
+}
+
+// Probe resolves every hostname with a newly configured resolver pool.
+func Probe(ctx context.Context, config Config, hostnames []string) ([]ProbeResult, error) {
+	prober, err := NewProber(config)
+	if err != nil {
+		return nil, fmt.Errorf("create DNS prober: %w", err)
+	}
+	return prober.ProbeAll(ctx, hostnames)
+}
+
+type Prober struct {
+	servers     []string
+	timeout     time.Duration
+	concurrency int
+	next        atomic.Uint64
+	deadMu      sync.RWMutex
+	deadApex    map[string]struct{}
+}
+
+type ProbeResult struct {
+	Hostname  string
+	Apex      string
+	Addresses []netip.Addr
+	Err       error
+	NXDomain  bool
+	DeadApex  bool
+}
+
+func (p *Prober) Probe(ctx context.Context, hostname string) (ProbeResult, error) {
+	if ctx == nil {
+		return ProbeResult{}, errors.New("probe DNS: nil context")
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostname)), ".")
+	if host == "" {
+		return ProbeResult{}, errors.New("probe DNS: empty hostname")
+	}
+	if strings.ContainsAny(host, " \t\r\n") {
+		return ProbeResult{}, fmt.Errorf("probe DNS %q: hostname contains whitespace", hostname)
+	}
+	apex := apexFor(host)
+	result := ProbeResult{Hostname: host, Apex: apex}
+	if p.isDead(apex) {
+		result.DeadApex = true
+		result.Err = fmt.Errorf("probe %s: %w", host, ErrDeadApex)
+		return result, result.Err
+	}
+
+	aRecords, err := p.exchange(ctx, host, mdns.TypeA)
+	if err != nil {
+		if errors.Is(err, ErrNXDomain) {
+			if host == apex {
+				p.markDead(apex)
+			}
+			result.NXDomain = true
+		}
+		result.Err = err
+		return result, err
+	}
+	result.Addresses = append(result.Addresses, publicAddresses(aRecords, mdns.TypeA)...)
+	if len(result.Addresses) > 0 {
+		return result, nil
+	}
+
+	aaaaRecords, err := p.exchange(ctx, host, mdns.TypeAAAA)
+	if err != nil {
+		if errors.Is(err, ErrNXDomain) {
+			if host == apex {
+				p.markDead(apex)
+			}
+			result.NXDomain = true
+		}
+		result.Err = err
+		return result, err
+	}
+	result.Addresses = append(result.Addresses, publicAddresses(aaaaRecords, mdns.TypeAAAA)...)
+	if len(result.Addresses) == 0 {
+		result.Err = fmt.Errorf("probe %s: %w", host, ErrNoPublicAddress)
+		return result, result.Err
+	}
+	return result, nil
+}
+
+func (p *Prober) ProbeHost(ctx context.Context, hostname string) (ProbeResult, error) {
+	return p.Probe(ctx, hostname)
+}
+
+func (p *Prober) ProbeAddresses(ctx context.Context, hostname string) ([]netip.Addr, error) {
+	result, err := p.Probe(ctx, hostname)
+	return result.Addresses, err
+}
+
+func (p *Prober) ProbeAll(ctx context.Context, hostnames []string) ([]ProbeResult, error) {
+	if ctx == nil {
+		return nil, errors.New("probe DNS batch: nil context")
+	}
+	results := make([]ProbeResult, len(hostnames))
+	jobs := make(chan int)
+	workerCount := p.concurrency
+	if workerCount > len(hostnames) {
+		workerCount = len(hostnames)
+	}
+	if workerCount == 0 {
+		return results, nil
+	}
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+	for i := 0; i < workerCount; i++ {
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				result, err := p.Probe(ctx, hostnames[index])
+				result.Err = err
+				results[index] = result
+			}
+		}()
+	}
+	for index := range hostnames {
+		select {
+		case jobs <- index:
+		case <-ctx.Done():
+			close(jobs)
+			workers.Wait()
+			return nil, fmt.Errorf("probe DNS batch: %w", ctx.Err())
+		}
+	}
+	close(jobs)
+	workers.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("probe DNS batch: %w", err)
+	}
+	return results, nil
+}
+
+func (p *Prober) exchange(ctx context.Context, hostname string, qtype uint16) (*mdns.Msg, error) {
+	queryContext, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	request := new(mdns.Msg)
+	request.SetQuestion(mdns.Fqdn(hostname), qtype)
+	server := p.servers[p.next.Add(1)%uint64(len(p.servers))]
+	client := &mdns.Client{Net: "udp", Timeout: p.timeout, Dialer: &net.Dialer{Timeout: p.timeout}}
+	response, elapsed, err := client.ExchangeContext(queryContext, request, server)
+	if err != nil {
+		return nil, fmt.Errorf("DNS %s query for %s via %s after %s: %w", mdns.TypeToString[qtype], hostname, server, elapsed, err)
+	}
+	if response == nil {
+		return nil, fmt.Errorf("DNS %s query for %s via %s: empty response", mdns.TypeToString[qtype], hostname, server)
+	}
+	if response.Rcode == mdns.RcodeNameError {
+		return response, fmt.Errorf("DNS %s query for %s via %s: %w", mdns.TypeToString[qtype], hostname, server, ErrNXDomain)
+	}
+	if response.Rcode != mdns.RcodeSuccess {
+		code := mdns.RcodeToString[response.Rcode]
+		if code == "" {
+			code = strconv.Itoa(response.Rcode)
+		}
+		return nil, fmt.Errorf("DNS %s query for %s via %s returned %s", mdns.TypeToString[qtype], hostname, server, code)
+	}
+	return response, nil
+}
+
+func publicAddresses(response *mdns.Msg, qtype uint16) []netip.Addr {
+	addresses := make([]netip.Addr, 0)
+	for _, answer := range response.Answer {
+		var candidate netip.Addr
+		var parsed bool
+		switch record := answer.(type) {
+		case *mdns.A:
+			if qtype == mdns.TypeA {
+				candidate, parsed = netip.AddrFromSlice(record.A)
+			}
+		case *mdns.AAAA:
+			if qtype == mdns.TypeAAAA {
+				candidate, parsed = netip.AddrFromSlice(record.AAAA)
+			}
+		default:
+			continue
+		}
+		if parsed && candidate.IsValid() && IsPublicUnicast(candidate) {
+			addresses = append(addresses, candidate)
+		}
+	}
+	return addresses
+}
+
+func IsPublicUnicast(address netip.Addr) bool {
+	if !address.IsValid() || !address.IsGlobalUnicast() || address.IsPrivate() || address.IsLoopback() || address.IsUnspecified() || address.IsMulticast() || address.IsLinkLocalUnicast() {
+		return false
+	}
+	if address.Is4() {
+		for _, prefix := range []netip.Prefix{
+			netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("169.254.0.0/16"),
+			netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.0/24"),
+			netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("224.0.0.0/4"), netip.MustParsePrefix("240.0.0.0/4"),
+		} {
+			if prefix.Contains(address) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, prefix := range []netip.Prefix{netip.MustParsePrefix("fc00::/7"), netip.MustParsePrefix("2001:db8::/32")} {
+		if prefix.Contains(address) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidatePublicAddress returns a descriptive error for an address rejected by IsPublicUnicast.
+func ValidatePublicAddress(address netip.Addr) error {
+	if !address.IsValid() {
+		return errors.New("address is invalid")
+	}
+	if !IsPublicUnicast(address) {
+		return fmt.Errorf("address %s is not a public unicast address", address)
+	}
+	return nil
+}
+
+func (p *Prober) isDead(apex string) bool {
+	p.deadMu.RLock()
+	_, found := p.deadApex[apex]
+	p.deadMu.RUnlock()
+	return found
+}
+
+func (p *Prober) markDead(apex string) {
+	p.deadMu.Lock()
+	p.deadApex[apex] = struct{}{}
+	p.deadMu.Unlock()
+}
+
+func apexFor(hostname string) string {
+	apex, err := publicsuffix.EffectiveTLDPlusOne(hostname)
+	if err == nil {
+		return apex
+	}
+	labels := strings.Split(hostname, ".")
+	if len(labels) < 2 {
+		return hostname
+	}
+	return strings.Join(labels[len(labels)-2:], ".")
+}
+
+func normalizeServer(server string) (string, error) {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return "", errors.New("empty server")
+	}
+	if host, port, err := net.SplitHostPort(server); err == nil {
+		if host == "" || port == "" {
+			return "", errors.New("server must contain a host and port")
+		}
+		if _, err := strconv.Atoi(port); err != nil {
+			return "", fmt.Errorf("invalid port %q: %w", port, err)
+		}
+		return net.JoinHostPort(host, port), nil
+	}
+	if strings.Count(server, ":") > 1 {
+		return net.JoinHostPort(server, "53"), nil
+	}
+	return net.JoinHostPort(server, "53"), nil
+}
+
+func splitServers(value string) []string {
+	parts := strings.FieldsFunc(value, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' })
+	servers := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.TrimSpace(part) != "" {
+			servers = append(servers, strings.TrimSpace(part))
+		}
+	}
+	return servers
+}

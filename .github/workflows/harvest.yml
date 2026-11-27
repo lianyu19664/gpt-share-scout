@@ -1,0 +1,212 @@
+name: harvest
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Harvester release tag (leave empty for latest v* tag)'
+        required: false
+        default: ''
+        type: string
+      max_zones:
+        description: 'Maximum CZDS zones to stream (0 = unlimited)'
+        required: false
+        default: '0'
+        type: string
+      max_lines_per_zone:
+        description: 'Maximum lines per CZDS zone (0 = unlimited)'
+        required: false
+        default: '0'
+        type: string
+      max_tiles:
+        description: 'Maximum CT data tiles per shard (0 = unlimited)'
+        required: false
+        default: '0'
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BATCH_TAG: batch-${{ github.run_id }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.prepare.outputs.shards }}
+      release_tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+      - name: Initialize workspace environment
+        run: |
+          mkdir -p .local/bin
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          echo "$PWD/.local/bin" >> "$GITHUB_PATH"
+      - name: Install DuckDB CLI
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          curl -fsSL --retry 3 --connect-timeout 15 https://install.duckdb.org | sh
+          echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
+      - name: Resolve harvester release tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$(gh release list --limit 50 --json tagName,isPrerelease --jq '[.[] | select(.tagName | startswith("v"))][0].tagName')"
+          fi
+          if [[ -z "$tag" || "$tag" == "null" ]]; then
+            echo "No v* release tag found" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Using harvester release tag: $tag"
+      - name: Download harvester release binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          gh release download "${{ steps.resolve.outputs.tag }}" --pattern "harvester-linux-amd64" -O harvester
+          chmod +x harvester
+      - name: Prepare zones and CT matrix
+        id: prepare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CZDS_TOKEN: ${{ secrets.CZDS_TOKEN }}
+          CZDS_USERNAME: ${{ secrets.CZDS_USERNAME }}
+          CZDS_PASSWORD: ${{ secrets.CZDS_PASSWORD }}
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          if [[ -n "${CZDS_TOKEN:-}" ]]; then printf '%s' "$CZDS_TOKEN" > ./czds.token; chmod 600 ./czds.token; fi
+          ./harvester prepare-zones \
+            --run-id "${{ github.run_id }}" \
+            --out-parquet zones.parquet \
+            --github-output "$GITHUB_OUTPUT" \
+            --czds-token-file ./czds.token \
+            --max-zones "${{ inputs.max_zones || '0' }}" \
+            --max-lines-per-zone "${{ inputs.max_lines_per_zone || '0' }}"
+          gh release view "$BATCH_TAG" >/dev/null 2>&1 || gh release create "$BATCH_TAG" --prerelease --title "$BATCH_TAG" --notes "Harvest staging assets for run ${{ github.run_id }}"
+          gh release upload "$BATCH_TAG" zones.parquet --clobber
+
+  scan:
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
+    steps:
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+      - name: Initialize workspace environment
+        run: |
+          mkdir -p .local/bin
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          echo "$PWD/.local/bin" >> "$GITHUB_PATH"
+      - name: Install DuckDB CLI
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          curl -fsSL --retry 3 --connect-timeout 15 https://install.duckdb.org | sh
+          echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
+      - name: Download harvester release binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          gh release download "${{ needs.prepare.outputs.release_tag }}" --pattern "harvester-linux-amd64" -O harvester
+          chmod +x harvester
+      - name: Download staged zones
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          gh release download "$BATCH_TAG" --pattern zones.parquet --dir .
+      - name: Scan CT shard and stage release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          out="shard_${{ matrix.shard.name }}.jsonl.zst"
+          ./harvester scan-shard \
+            --run-id "${{ github.run_id }}" \
+            --shard-name "${{ matrix.shard.name }}" \
+            --log-url "${{ matrix.shard.monitoring_url }}" \
+            --zones-parquet zones.parquet \
+            --max-tiles "${{ inputs.max_tiles || '0' }}" \
+            --out "$out"
+          uploaded=0
+          for attempt in 1 2 3; do
+            if gh release upload "$BATCH_TAG" "$out" --clobber; then uploaded=1; break; fi
+            sleep $((attempt * 3 + RANDOM % 4))
+          done
+          test "$uploaded" -eq 1
+
+  finalize:
+    needs: [prepare, scan]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+      - name: Initialize workspace environment
+        run: |
+          mkdir -p .local/bin
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          echo "$PWD/.local/bin" >> "$GITHUB_PATH"
+      - name: Install DuckDB CLI
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          curl -fsSL --retry 3 --connect-timeout 15 https://install.duckdb.org | sh
+          echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
+      - name: Download harvester release binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          gh release download "${{ needs.prepare.outputs.release_tag }}" --pattern "harvester-linux-amd64" -O harvester
+          chmod +x harvester
+      - name: Download staged shard assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          mkdir -p release-assets
+          if gh release view "$BATCH_TAG" --json assets --jq '.assets[].name' | grep -q '^shard_.*[.]jsonl[.]zst$'; then
+            gh release download "$BATCH_TAG" --pattern 'shard_*.jsonl.zst' --dir release-assets
+          fi
+      - name: Finalize DNS harvest and publish result
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          ./harvester finalize \
+            --run-id "${{ github.run_id }}" \
+            --shards-dir release-assets \
+            --out "harvest_${{ github.run_id }}.jsonl.zst"
+          gh release upload "$BATCH_TAG" "harvest_${{ github.run_id }}.jsonl.zst" --clobber
+          gh release delete-asset "$BATCH_TAG" zones.parquet --yes || true
+          for asset in release-assets/shard_*.jsonl.zst; do
+            [[ -e "$asset" ]] || continue
+            gh release delete-asset "$BATCH_TAG" "$(basename "$asset")" --yes || true
+          done
+          gh release edit "$BATCH_TAG" --prerelease=false

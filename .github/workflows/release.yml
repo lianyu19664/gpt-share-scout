@@ -1,0 +1,66 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '>=1.23'
+      - name: Initialize workspace environment
+        run: |
+          mkdir -p .local/bin
+          if [[ ! -f .local/env.sh ]]; then printf '%s\n' '#!/usr/bin/env bash' 'export PATH="$(pwd)/.local/bin:${PATH}"' 'export GOPATH=/tmp/go' 'export GOCACHE=/tmp/go-build' 'export TMPDIR=/tmp' > .local/env.sh; chmod +x .local/env.sh; fi
+          . .local/env.sh
+          export PATH="$PWD/.local/bin:$PATH"
+          echo "$PWD/.local/bin" >> "$GITHUB_PATH"
+      - name: Install DuckDB CLI
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          curl -fsSL --retry 3 --connect-timeout 15 https://install.duckdb.org | sh
+          echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
+      - name: Install golangci-lint
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          archive="/tmp/golangci-lint.tar.gz"
+          curl -fsSL --retry 3 --connect-timeout 15 -o "$archive" https://github.com/golangci/golangci-lint/releases/download/v1.64.8/golangci-lint-1.64.8-linux-amd64.tar.gz
+          mkdir -p /tmp/golangci-lint
+          tar -xzf "$archive" -C /tmp/golangci-lint --strip-components=1
+          install -m 0755 /tmp/golangci-lint/golangci-lint .local/bin/golangci-lint
+          echo "$PWD/.local/bin" >> "$GITHUB_PATH"
+      - name: Verify source
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          test -z "$(gofmt -s -l .)" || { echo 'gofmt failed'; exit 1; }
+          go vet ./...
+          golangci-lint run --enable=errcheck,bodyclose,contextcheck,govet ./...
+          go test -race -count=1 ./...
+      - name: Build static Linux binary
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" -o harvester-linux-amd64 ./cmd/harvester
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" harvester-linux-amd64 --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" harvester-linux-amd64 --title "${GITHUB_REF_NAME}" --generate-notes
+          fi

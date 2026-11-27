@@ -1,0 +1,457 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"gpt-share-scout/internal/ct"
+	"gpt-share-scout/internal/dns"
+	"gpt-share-scout/internal/model"
+	"gpt-share-scout/internal/zones"
+)
+
+//go:embed sql/finalize.sql
+var sqlTemplates embed.FS
+
+func main() {
+	ctx := context.Background()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: harvester <prepare-zones|scan-shard|finalize> [flags]")
+	}
+	switch args[0] {
+	case "prepare-zones":
+		return runPrepareZones(ctx, args[1:])
+	case "scan-shard":
+		return runScanShard(ctx, args[1:])
+	case "finalize":
+		return runFinalize(ctx, args[1:])
+	case "help", "--help", "-h":
+		return fmt.Errorf("usage: harvester <prepare-zones|scan-shard|finalize> [flags]")
+	default:
+		return fmt.Errorf("unknown subcommand %q", args[0])
+	}
+}
+
+func runPrepareZones(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("prepare-zones", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	runID := flags.String("run-id", "", "harvest run identifier")
+	outParquet := flags.String("out-parquet", "zones.parquet", "output zones parquet path")
+	githubOutput := flags.String("github-output", "", "GitHub Actions output file")
+	czdsTokenFile := flags.String("czds-token-file", "", "CZDS token file")
+	czdsBaseURL := flags.String("czds-base-url", "https://czds-api.icann.org", "CZDS API base URL")
+	zoneURLs := flags.String("zone-urls", "", "comma-separated zone URLs")
+	rootZoneURL := flags.String("root-zone-url", "", "IANA root zone URL")
+	pslURL := flags.String("psl-url", "", "Public Suffix List URL")
+	logListURL := flags.String("log-list-url", zones.DefaultLogListURL, "Chrome CT log list URL")
+	maxZones := flags.Int("max-zones", 0, "maximum zones to stream, or zero for unlimited")
+	maxLines := flags.Int("max-lines-per-zone", 0, "maximum lines per zone, or zero for unlimited")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return fmt.Errorf("parse prepare-zones flags: %w", err)
+	}
+	if *maxZones < 0 || *maxLines < 0 {
+		return fmt.Errorf("prepare-zones bounds must be non-negative")
+	}
+	configuredZones := splitComma(*zoneURLs)
+	rootURL, psl := *rootZoneURL, *pslURL
+	result, err := zones.Prepare(ctx, zones.Config{
+		CZDSBaseURL:     *czdsBaseURL,
+		CZDSTokenFile:   *czdsTokenFile,
+		ZoneURLs:        configuredZones,
+		RootZoneURL:     rootURL,
+		PSLURL:          psl,
+		MaxZones:        *maxZones,
+		MaxLinesPerZone: *maxLines,
+		OutParquet:      *outParquet,
+		LogListURL:      *logListURL,
+	})
+	if err != nil {
+		return fmt.Errorf("prepare zones: %w", err)
+	}
+	if *runID != "" {
+		if err := writeMatrixFile(result.MatrixJSON, *runID); err != nil {
+			return err
+		}
+	}
+	if *githubOutput != "" {
+		if err := writeGitHubOutputs(*githubOutput, result); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runScanShard(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("scan-shard", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	flags.String("run-id", "", "harvest run identifier")
+	shardName := flags.String("shard-name", "shard", "CT shard name")
+	logURL := flags.String("log-url", "", "CT monitoring URL")
+	zonesParquet := flags.String("zones-parquet", "zones.parquet", "zones parquet path")
+	maxTiles := flags.Int("max-tiles", 0, "maximum CT data tiles to fetch, or zero for unlimited")
+	out := flags.String("out", "", "output JSONL Zstandard path")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return fmt.Errorf("parse scan-shard flags: %w", err)
+	}
+	if *logURL == "" {
+		return fmt.Errorf("scan-shard requires --log-url")
+	}
+	if *maxTiles < 0 {
+		return fmt.Errorf("scan-shard --max-tiles must be non-negative")
+	}
+	if *out == "" {
+		*out = "shard_" + safeName(*shardName) + ".jsonl.zst"
+	}
+	if err := ct.ProcessShard(ctx, ct.Config{ZonesParquet: *zonesParquet, MaxTiles: *maxTiles}, ct.Shard{
+		Name:          *shardName,
+		MonitoringURL: *logURL,
+		LetsEncrypt:   isLetsEncryptShard(*shardName, *logURL),
+	}, *out); err != nil {
+		return fmt.Errorf("scan shard %q: %w", *shardName, err)
+	}
+	return nil
+}
+
+func isLetsEncryptShard(name, logURL string) bool {
+	value := strings.ToLower(name + " " + logURL)
+	normalized := strings.NewReplacer("'", "", " ", "", "-", "", "_", "").Replace(value)
+	return strings.Contains(normalized, "letsencrypt")
+}
+
+func runFinalize(ctx context.Context, args []string) (retErr error) {
+	flags := flag.NewFlagSet("finalize", flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	runID := flags.String("run-id", "", "harvest run identifier")
+	shardsDir := flags.String("shards-dir", ".", "directory containing shard_*.jsonl.zst")
+	out := flags.String("out", "", "final JSONL Zstandard path")
+	dnsServers := flags.String("dns-servers", "", "comma-separated DNS servers")
+	dnsConcurrency := flags.Int("dns-concurrency", 512, "maximum concurrent DNS probes")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return fmt.Errorf("parse finalize flags: %w", err)
+	}
+	if *out == "" {
+		if *runID == "" {
+			return fmt.Errorf("finalize requires --out or --run-id")
+		}
+		*out = "harvest_" + safeName(*runID) + ".jsonl.zst"
+	}
+	if *dnsConcurrency < 1 {
+		return fmt.Errorf("finalize --dns-concurrency must be positive")
+	}
+	paths, err := filepath.Glob(filepath.Join(*shardsDir, "shard_*.jsonl.zst"))
+	if err != nil {
+		return fmt.Errorf("find shard outputs: %w", err)
+	}
+	config := dns.DefaultConfig()
+	if *dnsServers != "" {
+		config.Servers = splitComma(*dnsServers)
+	}
+	config.Concurrency = *dnsConcurrency
+	prober, err := dns.NewProber(config)
+	if err != nil {
+		return fmt.Errorf("create DNS prober: %w", err)
+	}
+	writer, err := model.NewJSONLZstdWriter(ctx, *out)
+	if err != nil {
+		return fmt.Errorf("open final output: %w", err)
+	}
+	if len(paths) == 0 {
+		if err := writer.Close(); err != nil {
+			return fmt.Errorf("close empty final output: %w", err)
+		}
+		return nil
+	}
+	joinedPath, err := deduplicateCandidates(ctx, *shardsDir)
+	if err != nil {
+		closeErr := writer.Close()
+		return fmt.Errorf("deduplicate candidates: %w", errors.Join(err, closeErr))
+	}
+	defer func() {
+		if removeErr := os.Remove(joinedPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			retErr = errors.Join(retErr, fmt.Errorf("remove temporary deduplicated candidates: %w", removeErr))
+		}
+	}()
+	if err := streamFinalizeCandidates(ctx, prober, writer, joinedPath, *dnsConcurrency); err != nil {
+		closeErr := writer.Close()
+		return fmt.Errorf("finalize candidates: %w", errors.Join(err, closeErr))
+	}
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("close final output: %w", err)
+	}
+	return nil
+}
+
+func deduplicateCandidates(ctx context.Context, shardsDir string) (string, error) {
+	template, err := sqlTemplates.ReadFile("sql/finalize.sql")
+	if err != nil {
+		return "", fmt.Errorf("read embedded finalize SQL: %w", err)
+	}
+	glob := filepath.Join(shardsDir, "shard_*.jsonl.zst")
+	hasCandidates, err := shardsHaveCandidates(ctx, shardsDir)
+	if err != nil {
+		return "", err
+	}
+	if !hasCandidates {
+		joinedFile, err := os.CreateTemp(os.TempDir(), "gpt-share-scout-finalize-*.csv")
+		if err != nil {
+			return "", fmt.Errorf("create empty deduplicated candidates: %w", err)
+		}
+		joinedPath := joinedFile.Name()
+		if _, err := joinedFile.WriteString("hostname,origin,log_url,entry_index,not_before,not_after\n"); err != nil {
+			closeErr := joinedFile.Close()
+			removeErr := os.Remove(joinedPath)
+			return "", errors.Join(fmt.Errorf("write empty deduplicated candidates: %w", err), closeErr, removeErr)
+		}
+		if err := joinedFile.Close(); err != nil {
+			removeErr := os.Remove(joinedPath)
+			return "", errors.Join(fmt.Errorf("close empty deduplicated candidates: %w", err), removeErr)
+		}
+		return joinedPath, nil
+	}
+	sql := strings.ReplaceAll(string(template), "__SHARDS_GLOB__", sqlQuote(glob))
+	sql = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
+	joinedFile, err := os.CreateTemp(os.TempDir(), "gpt-share-scout-finalize-*.csv")
+	if err != nil {
+		return "", fmt.Errorf("create temporary deduplicated candidates: %w", err)
+	}
+	joinedPath := joinedFile.Name()
+	if err := joinedFile.Close(); err != nil {
+		removeErr := os.Remove(joinedPath)
+		return "", errors.Join(fmt.Errorf("close temporary deduplicated candidates: %w", err), removeErr)
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, 45*time.Minute)
+	defer cancel()
+	copySQL := "COPY (" + sql + ") TO '" + sqlQuote(joinedPath) + "' (FORMAT CSV, HEADER TRUE);"
+	cmd := newDuckDBCommand(commandCtx, "duckdb", "-c", copySQL)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		removeErr := os.Remove(joinedPath)
+		return "", errors.Join(fmt.Errorf("deduplicate shard candidates with duckdb: %w: %s", err, strings.TrimSpace(string(output))), removeErr)
+	}
+	return joinedPath, nil
+}
+
+func shardsHaveCandidates(ctx context.Context, shardsDir string) (bool, error) {
+	paths, err := filepath.Glob(filepath.Join(shardsDir, "shard_*.jsonl.zst"))
+	if err != nil {
+		return false, fmt.Errorf("find shard outputs: %w", err)
+	}
+	for _, path := range paths {
+		reader, err := model.NewJSONLZstdReader(ctx, path)
+		if err != nil {
+			return false, fmt.Errorf("open shard %q: %w", path, err)
+		}
+		var candidate model.Candidate
+		hasCandidate, nextErr := reader.Next(ctx, &candidate)
+		closeErr := reader.Close()
+		if nextErr != nil || closeErr != nil {
+			return false, errors.Join(fmt.Errorf("read shard %q: %w", path, nextErr), closeErr)
+		}
+		if hasCandidate {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func streamFinalizeCandidates(ctx context.Context, prober *dns.Prober, writer *model.JSONLZstdWriter, path string, batchSize int) (retErr error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open deduplicated candidates: %w", err)
+	}
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("close deduplicated candidate file: %w", closeErr))
+		}
+	}()
+	reader := csv.NewReader(file)
+	header, err := reader.Read()
+	if err != nil {
+		return fmt.Errorf("read deduplicated candidate header: %w", err)
+	}
+	columns := make(map[string]int, len(header))
+	for index, name := range header {
+		columns[strings.ToLower(strings.TrimSpace(name))] = index
+	}
+	for _, name := range []string{"hostname", "origin", "log_url", "entry_index", "not_before", "not_after"} {
+		if _, ok := columns[name]; !ok {
+			return fmt.Errorf("deduplicated candidate output missing %q", name)
+		}
+	}
+	if batchSize < 1 {
+		batchSize = 512
+	}
+	batch := make([]model.Candidate, 0, batchSize)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		results, err := prober.ProbeAll(ctx, candidateHostnames(batch))
+		if err != nil {
+			return fmt.Errorf("probe candidate batch: %w", err)
+		}
+		for index, result := range results {
+			if len(result.Addresses) == 0 {
+				continue
+			}
+			if err := writer.Write(ctx, batch[index]); err != nil {
+				return fmt.Errorf("write live candidate %q: %w", batch[index].Hostname, err)
+			}
+		}
+		batch = batch[:0]
+		return nil
+	}
+	for {
+		row, err := reader.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read deduplicated candidate: %w", err)
+		}
+		if len(row) != len(header) {
+			return fmt.Errorf("deduplicated candidate row has %d columns, want %d", len(row), len(header))
+		}
+		entryIndex, err := strconv.ParseUint(row[columns["entry_index"]], 10, 64)
+		if err != nil {
+			return fmt.Errorf("parse candidate entry index: %w", err)
+		}
+		notBefore, err := parseDuckTime(row[columns["not_before"]])
+		if err != nil {
+			return fmt.Errorf("parse candidate not_before: %w", err)
+		}
+		notAfter, err := parseDuckTime(row[columns["not_after"]])
+		if err != nil {
+			return fmt.Errorf("parse candidate not_after: %w", err)
+		}
+		batch = append(batch, model.Candidate{Hostname: row[columns["hostname"]], Origin: row[columns["origin"]], CtEvidence: &model.CtEvidence{LogURL: row[columns["log_url"]], EntryIndex: entryIndex, NotBefore: notBefore, NotAfter: notAfter}})
+		if len(batch) >= batchSize {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return flush()
+}
+
+func parseDuckTime(value string) (time.Time, error) {
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05Z07", "2006-01-02 15:04:05-07"} {
+		if parsed, err := time.Parse(layout, value); err == nil {
+			return parsed, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unsupported timestamp %q", value)
+}
+
+func newDuckDBCommand(ctx context.Context, path string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, path, args...)
+	env := make([]string, 0, len(os.Environ()))
+	for _, value := range os.Environ() {
+		if strings.HasPrefix(value, "CODEX_") {
+			continue
+		}
+		env = append(env, value)
+	}
+	cmd.Env = env
+	return cmd
+}
+
+func sqlQuote(value string) string {
+	return strings.ReplaceAll(value, "'", "''")
+}
+
+func candidateHostnames(candidates []model.Candidate) []string {
+	hostnames := make([]string, len(candidates))
+	for index, candidate := range candidates {
+		hostnames[index] = candidate.Hostname
+	}
+	return hostnames
+}
+
+func writeGitHubOutputs(path string, result zones.Result) error {
+	matrix := result.MatrixJSON
+	if len(matrix) == 0 {
+		matrix = []byte("[]")
+	}
+	if !json.Valid(matrix) {
+		return fmt.Errorf("encode GitHub shard matrix: invalid JSON")
+	}
+	contents := "shards=" + string(matrix) + "\n"
+	covered, err := json.Marshal(result.CoveredTLDs)
+	if err != nil {
+		return fmt.Errorf("encode covered TLDs: %w", err)
+	}
+	contents += "covered_tlds=" + string(covered) + "\n"
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		return fmt.Errorf("write GitHub outputs %q: %w", path, err)
+	}
+	return nil
+}
+
+func writeMatrixFile(matrix []byte, runID string) error {
+	if len(matrix) == 0 {
+		matrix = []byte("[]")
+	}
+	path := "shards_matrix_" + safeName(runID) + ".json"
+	if err := os.WriteFile(path, matrix, 0o600); err != nil {
+		return fmt.Errorf("write shard matrix %q: %w", path, err)
+	}
+	return nil
+}
+
+func splitComma(value string) []string {
+	parts := strings.Split(value, ",")
+	result := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			result = append(result, part)
+		}
+	}
+	return result
+}
+
+func safeName(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "shard"
+	}
+	var builder strings.Builder
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			builder.WriteRune(r)
+		}
+	}
+	if builder.Len() == 0 {
+		return "shard"
+	}
+	return builder.String()
+}

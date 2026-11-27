@@ -1,0 +1,14 @@
+./czds.token
+czds.token
+./czds.tonke
+czds.tonke
+*.tonke
+
+# Local build and generated harvest outputs
+harvester-linux-amd64
+zones.parquet
+shard_*.jsonl.zst
+harvest_*.jsonl.zst
+shards_matrix.json
+shards_matrix_*.json
+coverage.out

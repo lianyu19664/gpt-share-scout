@@ -1,0 +1,70 @@
+{
+  "operators": [
+    {
+      "logs": [],
+      "name": "Google",
+      "tiled_logs": [
+        {
+          "description": "Fixture Google log",
+          "log_id": "google-fixture",
+          "monitoring_url": "http://127.0.0.1:0/google/",
+          "state": {
+            "usable": {
+              "timestamp": "2026-01-01T00:00:00Z"
+            }
+          },
+          "temporal_interval": {
+            "end": "2027-01-01T00:00:00Z",
+            "start": "2026-01-01T00:00:00Z"
+          },
+          "tile_index": 256,
+          "url": "https://fixture.invalid/google/"
+        }
+      ]
+    },
+    {
+      "logs": [],
+      "name": "Let's Encrypt",
+      "tiled_logs": [
+        {
+          "description": "Fixture Let's Encrypt log",
+          "log_id": "le-fixture",
+          "monitoring_url": "http://127.0.0.1:0/le/",
+          "state": {
+            "usable": {
+              "timestamp": "2026-01-01T00:00:00Z"
+            }
+          },
+          "temporal_interval": {
+            "end": "2027-01-01T00:00:00Z",
+            "start": "2026-01-01T00:00:00Z"
+          },
+          "tile_index": 256,
+          "url": "https://fixture.invalid/le/"
+        }
+      ]
+    },
+    {
+      "logs": [],
+      "name": "Geomys",
+      "tiled_logs": [
+        {
+          "description": "Fixture Geomys log",
+          "log_id": "geomys-fixture",
+          "monitoring_url": "http://127.0.0.1:0/geomys/",
+          "state": {
+            "usable": {
+              "timestamp": "2026-01-01T00:00:00Z"
+            }
+          },
+          "temporal_interval": {
+            "end": "2027-01-01T00:00:00Z",
+            "start": "2026-01-01T00:00:00Z"
+          },
+          "tile_index": 256,
+          "url": "https://fixture.invalid/geomys/"
+        }
+      ]
+    }
+  ]
+}
