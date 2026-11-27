@@ -138,9 +138,10 @@ func ResolveToken(ctx context.Context, token, tokenFile, username, password, bas
 		return "", fmt.Errorf("CZDS authentication returned HTTP %s", resp.Status)
 	}
 	var result struct {
-		Token       string `json:"token"`
-		JWT         string `json:"jwt"`
-		AccessToken string `json:"access_token"`
+		Token            string `json:"token"`
+		JWT              string `json:"jwt"`
+		AccessToken      string `json:"access_token"`
+		AccessTokenCamel string `json:"accessToken"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return "", fmt.Errorf("decode CZDS authentication response: %w", err)
@@ -152,6 +153,9 @@ func ResolveToken(ctx context.Context, token, tokenFile, username, password, bas
 		return value, nil
 	}
 	if value := strings.TrimSpace(result.AccessToken); value != "" {
+		return value, nil
+	}
+	if value := strings.TrimSpace(result.AccessTokenCamel); value != "" {
 		return value, nil
 	}
 	return "", fmt.Errorf("CZDS authentication response did not contain a token")
