@@ -6,6 +6,7 @@ require (
 	github.com/klauspost/compress v1.17.11
 	github.com/miekg/dns v1.1.62
 	golang.org/x/net v0.35.0
+	modernc.org/sqlite v1.34.5
 )
 
 require (
