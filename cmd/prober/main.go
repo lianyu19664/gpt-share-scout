@@ -1,5 +1,6 @@
 // Command prober runs Stage 4 edge HTTPS probing against a Stage 3 harvest
-// package (harvest_<run_id>.jsonl.zst) and exports classified targets.
+// package (harvest_<run_id>.jsonl.zst), exports classified targets, or launches
+// the embedded localhost Web UI dashboard.
 package main
 
 import (
@@ -20,6 +21,7 @@ import (
 	"gpt-share-scout/internal/model"
 	"gpt-share-scout/internal/probe"
 	"gpt-share-scout/internal/store"
+	"gpt-share-scout/internal/ui"
 )
 
 func main() {
@@ -38,11 +40,13 @@ func run(ctx context.Context, args []string) error {
 	}
 	switch args[0] {
 	case "run":
-		return runProbe(ctx, args[1:])
+		return runProbeCLI(ctx, args[1:])
 	case "export":
 		return runExport(ctx, args[1:])
+	case "ui":
+		return runUI(ctx, args[1:])
 	case "help", "--help", "-h":
-		fmt.Println("usage: prober <run|export> [flags]")
+		fmt.Println("usage: prober <run|export|ui> [flags]")
 		return nil
 	default:
 		return fmt.Errorf("unknown subcommand %q\n%w", args[0], usageError())
@@ -50,10 +54,25 @@ func run(ctx context.Context, args []string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: prober <run|export> [flags]")
+	return errors.New("usage: prober <run|export|ui> [flags]")
 }
 
-func runProbe(ctx context.Context, args []string) (retErr error) {
+func runUI(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("ui", flag.ContinueOnError)
+	addr := flags.String("addr", "127.0.0.1:0", "loopback listen address (e.g. 127.0.0.1:8787 or 127.0.0.1:0)")
+	dbPath := flags.String("db", "prober.db", "default SQLite database path")
+	noBrowser := flags.Bool("no-browser", false, "do not auto-open the system browser")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	srv := ui.NewServer(executeProbe, *dbPath)
+	return srv.Serve(ctx, *addr, !*noBrowser)
+}
+
+func runProbeCLI(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
 	inputPath := flags.String("input", "", "input harvest_<run_id>.jsonl.zst path")
 	dbPath := flags.String("db", "prober.db", "SQLite database path")
@@ -68,11 +87,27 @@ func runProbe(ctx context.Context, args []string) (retErr error) {
 		}
 		return err
 	}
-	if strings.TrimSpace(*inputPath) == "" {
+	cfg := ui.RunConfig{
+		Input:        *inputPath,
+		DB:           *dbPath,
+		Concurrency:  *concurrency,
+		DNSServers:   *dnsServers,
+		Resume:       *resume,
+		SkipWAFStore: *skipWAFStore,
+		MaxHosts:     *maxHosts,
+	}
+	return executeProbe(ctx, cfg, nil)
+}
+
+func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (retErr error) {
+	if strings.TrimSpace(cfg.Input) == "" {
 		return errors.New("prober run: --input is required")
 	}
+	if strings.TrimSpace(cfg.DB) == "" {
+		cfg.DB = "prober.db"
+	}
 
-	st, err := store.Open(ctx, filepath.Clean(*dbPath))
+	st, err := store.Open(ctx, filepath.Clean(cfg.DB))
 	if err != nil {
 		return err
 	}
@@ -83,11 +118,11 @@ func runProbe(ctx context.Context, args []string) (retErr error) {
 	}()
 
 	pCfg := probe.DefaultConfig()
-	if *concurrency > 0 {
-		pCfg.GlobalConcurrency = *concurrency
+	if cfg.Concurrency > 0 {
+		pCfg.GlobalConcurrency = cfg.Concurrency
 	}
-	if strings.TrimSpace(*dnsServers) != "" {
-		for _, part := range strings.Split(*dnsServers, ",") {
+	if strings.TrimSpace(cfg.DNSServers) != "" {
+		for _, part := range strings.Split(cfg.DNSServers, ",") {
 			if trimmed := strings.TrimSpace(part); trimmed != "" {
 				pCfg.DNSServers = append(pCfg.DNSServers, trimmed)
 			}
@@ -98,7 +133,7 @@ func runProbe(ctx context.Context, args []string) (retErr error) {
 		return err
 	}
 
-	reader, err := model.NewJSONLZstdReader(ctx, filepath.Clean(*inputPath))
+	reader, err := model.NewJSONLZstdReader(ctx, filepath.Clean(cfg.Input))
 	if err != nil {
 		return fmt.Errorf("open harvest input: %w", err)
 	}
@@ -137,27 +172,44 @@ func runProbe(ctx context.Context, args []string) (retErr error) {
 			if client.IsWildcardSuppressed(item.hostname) {
 				continue
 			}
+			if tracker != nil {
+				tracker.WorkerEnter()
+			}
 			sess, err := client.NewSession(ctx, item.hostname, item.origin)
 			if err != nil {
-				_, schedErr := st.ScheduleRetry(ctx, item.hostname, item.origin, item.attempt, 0, err)
+				if tracker != nil {
+					tracker.WorkerLeave()
+				}
+				queued, schedErr := st.ScheduleRetry(ctx, item.hostname, item.origin, item.attempt, 0, err)
+				if queued && tracker != nil {
+					tracker.RecordRetry()
+				}
 				recordErr(schedErr)
 				continue
 			}
 			res, evalErr := evaluate.Evaluate(ctx, sess, item.hostname, item.origin)
 			sess.Close()
+			if tracker != nil {
+				tracker.WorkerLeave()
+			}
 
 			if evalErr != nil {
 				var tErr *evaluate.TransientError
 				if errors.As(evalErr, &tErr) {
-					_, schedErr := st.ScheduleRetry(ctx, item.hostname, item.origin, item.attempt, tErr.RetryAfter, tErr)
+					queued, schedErr := st.ScheduleRetry(ctx, item.hostname, item.origin, item.attempt, tErr.RetryAfter, tErr)
+					if queued && tracker != nil {
+						tracker.RecordRetry()
+					}
 					recordErr(schedErr)
 					continue
 				}
 				recordErr(evalErr)
 				continue
 			}
-			if saveErr := st.SaveResult(ctx, res, *skipWAFStore); saveErr != nil {
+			if saveErr := st.SaveResult(ctx, res, cfg.SkipWAFStore); saveErr != nil {
 				recordErr(saveErr)
+			} else if tracker != nil {
+				tracker.RecordResult(res)
 			}
 		}
 	}
@@ -172,7 +224,7 @@ func runProbe(ctx context.Context, args []string) (retErr error) {
 		if ctx.Err() != nil {
 			break
 		}
-		if *maxHosts > 0 && dispatched >= *maxHosts {
+		if cfg.MaxHosts > 0 && dispatched >= cfg.MaxHosts {
 			break
 		}
 		var cand model.Candidate
@@ -185,7 +237,7 @@ func runProbe(ctx context.Context, args []string) (retErr error) {
 		if !ok {
 			break
 		}
-		if *resume {
+		if cfg.Resume {
 			done, checkErr := st.IsScanned(ctx, cand.Hostname)
 			if checkErr != nil {
 				recordErr(checkErr)
@@ -202,7 +254,6 @@ func runProbe(ctx context.Context, args []string) (retErr error) {
 		}
 	}
 
-	// Drain any immediately due retry jobs before shutdown if context is still active.
 	if ctx.Err() == nil {
 		due, dueErr := st.ListDueRetries(ctx, time.Now().UTC(), pCfg.GlobalConcurrency)
 		if dueErr != nil {

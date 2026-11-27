@@ -4,21 +4,24 @@
 
 本系统是一套低成本、高吞吐、按需运行的全网公开 HTTPS 域名发现、清洗与目标识别流水线，按职责拆分为两个完全解耦的交付层：
 
-| 层次 | 入口与运行环境 | 职责边界 | 当前状态 |
-| :--- | :--- | :--- | :--- |
-| **云端基础设施层（阶段 1～3）** | `cmd/harvester`（Linux 静态二进制，GitHub Actions） | 纯基础设施级 ETL：CZDS Zone 清洗、Static CT 证书提取、跨分片去重与公网 DNS 探活；**绝不包含业务指纹或业务 HTTP 请求** | 已实现并在 GitHub Actions 闭环验证 |
-| **边缘业务探测层（阶段 4）** | `cmd/prober`（Windows 静态二进制，本地桌面端） | 拉取云端交付包，执行低侵入、遵守防护边界的 5 步 HTTPS 探测，识别 `jurieo/gpt-share-server` 目标服务并按五态模型落库导出 | 开发中（当前重点） |
+| 层次 | 入口与运行环境 | 职责边界 | 当前状态 | 
+| ----- | ----- | ----- | ----- | 
+| **云端基础设施层（阶段 1～3）** | `cmd/harvester`（Linux 静态二进制，GitHub Actions） | 纯基础设施级 ETL：CZDS Zone 清洗、Static CT 证书提取、跨分片去重与公网 DNS 探活；**绝不包含业务指纹或业务 HTTP 请求** | 已实现并在 GitHub Actions 闭环验证 | 
+| **边缘业务探测层（阶段 4）** | `cmd/prober`（Windows 静态二进制，本地桌面端） | 拉取云端交付包，执行低侵入、遵守防护边界的 5 步 HTTPS 探测，识别 `jurieo/gpt-share-server` 目标服务并按五态模型落库导出 | 开发中（当前重点） | 
 
 ### 核心技术选型原则
 
 * **数据源组合**：以 ICANN CZDS 权威已注册主域为白名单，与三大主干 Static CT 日志（Google、Let's Encrypt、Geomys）求交集，在发起任何 DNS/HTTP 探测前提前剔除过期、注销与停靠域名。
+
 * **按需批处理架构**：放弃常驻单机监控，将高带宽与高计算阶段放到 GitHub Actions 按需执行、跑完即焚；边缘探测放到本地 Windows 环境以避开机房 IP 拦截与低配 VPS 瓶颈。
+
 * **Go + 外部 DuckDB CLI（零 CGo）**：网络流式处理、二进制协议解析与高并发探测由 Go（`go 1.23`）实现；亿级数据的过滤、关联与全局去重通过外部 DuckDB CLI 执行内嵌 `.sql` 完成 Out-of-Core 磁盘外排序，避免 OOM 并保持纯静态交叉编译能力。
+
 * **纯 GitHub Release 中转**：放弃 Actions Artifact（绕过 500 MB 免费限额与 `.zip` 二次封装开销），所有中间产物与最终交付包统一通过 `batch-<RUN_ID>` Release 流转，收尾自动清理临时附件。
 
 ## 2. 系统全景与数据契约
 
-```text
+```
 [阶段 1: prepare-zones (GitHub Actions 单容器)]
   CZDS 授权 Zone 流 + Chrome v3 log_list.json
     ──► DuckDB 剔除停靠域与 xn-- ──► zones.parquet + shards
@@ -37,42 +40,56 @@
 [阶段 4: prober (Windows 边缘端)]
   拉取 harvest_<run_id>.jsonl.zst
     ──► 会话级 DNS Pinning + v4 五步状态机（五态判定） ──► 本地 SQLite (WAL) ──► JSONL / CSV 导出
+
 ```
 
 ### 阶段间核心数据契约
 
-| 产物 | 生产阶段 | 消费阶段 | 预估体积 | 契约约束 |
-| :--- | :--- | :--- | :--- | :--- |
-| `zones.parquet` | 阶段 1 | 阶段 2 | 900 MB ～ 1.1 GB | Parquet + Zstd，含已清洗注册主域及完整读取的 `covered_tlds` 集合 |
-| `shards` | 阶段 1 | 阶段 2 | 单行 JSON | 输出至 `GITHUB_OUTPUT`，字段为 `name`（文件安全标识）、`operator`、`monitoring_url` |
-| `shard_<name>.jsonl.zst` | 阶段 2 | 阶段 3 | 50 MB ～ 400 MB / 分片 | 分片内按 `hostname` 去重的存活候选，阶段 3 收尾后删除 |
-| `harvest_<run_id>.jsonl.zst` | 阶段 3 | 阶段 4 | 500 MB ～ 1.4 GB | 稳定低于 GitHub Release 2 GiB 上限；仅保留 `hostname`、`origin`、`ct_evidence`（**不固化 IP**，防止 TTL 过期） |
+| 产物 | 生产阶段 | 消费阶段 | 预估体积 | 契约约束 | 
+| ----- | ----- | ----- | ----- | ----- | 
+| `zones.parquet` | 阶段 1 | 阶段 2 | 900 MB ～ 1.1 GB | Parquet + Zstd，含已清洗注册主域及完整读取的 `covered_tlds` 集合 | 
+| `shards` | 阶段 1 | 阶段 2 | 单行 JSON | 输出至 `GITHUB_OUTPUT`，字段为 `name`（文件安全标识）、`operator`、`monitoring_url` | 
+| `shard_<name>.jsonl.zst` | 阶段 2 | 阶段 3 | 50 MB ～ 400 MB / 分片 | 分片内按 `hostname` 去重的存活候选，阶段 3 收尾后删除 | 
+| `harvest_<run_id>.jsonl.zst` | 阶段 3 | 阶段 4 | 500 MB ～ 1.4 GB | 稳定低于 GitHub Release 2 GiB 上限；仅保留 `hostname`、`origin`、`ct_evidence`（**不固化 IP**，防止 TTL 过期） | 
 
 ## 3. 云端清洗层设计（阶段 1～3，`cmd/harvester`，已实现）
 
 ### 3.1 阶段 1：`prepare-zones`
 
 * **做什么**：拉取授权 CZDS Zone 文件并清洗为 `zones.parquet`，同时筛选活跃 Static CT 分片列表。
+
 * **怎么做与关键约束**：
+
   * **凭证优先级**：`CZDS_TOKEN` 环境变量 → `--czds-token-file` → 本地 `./czds.token` / `./czds.tonke` → `CZDS_USERNAME` + `CZDS_PASSWORD` 向 `https://account-api.icann.org/api/authenticate` 换取 Token（兼容 `accessToken` 驼峰字段，严禁打印或持久化凭证）。
+
   * **流式零落盘解析**：拉取链接列表后直接流式 `GET` + `gzip` 解压（严禁逐个 `HEAD`），大体积 Zone 不设总时长硬超时，行缓冲扩容至 `1 MiB` 兼容长 `DNSKEY`/`RRSIG` 记录；支持 `--max-zones` 与 `--max-lines-per-zone` 有限验证。
+
   * **Out-of-Core 清洗**：解析结果直接流式写入临时文件，由 `internal/zones/sql/zones.sql` 过滤 `xn--` 与停靠平台 NS 并导出 `zones.parquet`；仅完整无错读完的 TLD 写入 `covered_tlds`，未覆盖后缀走后续配额规则。
+
   * **分片筛选**：严格按 Chrome v3 Schema 读取 `operators[].tiled_logs`（禁止回退传统 RFC 6962 `logs[]`），筛选 Google、Let's Encrypt、Geomys 中 `usable` 且时间窗口相交的分片。
 
 ### 3.2 阶段 2：`scan-shard`
 
 * **做什么**：扫描单个 Static CT 分片，提取有效域名并与 `zones.parquet` 求交集。
+
 * **怎么做与关键约束**：
+
   * **纯 Static CT 协议**：仅访问 `monitoring_url`，携带标准 `User-Agent` 并针对 HTTP `429`/`5xx` 执行带 `Retry-After` 的指数退避重试；按 C2SP `tlog-tiles` Base-1000 分层路径拉取数据 Tile（校验 HTTP `200` + `application/octet-stream`），按 C2SP `static-ct-api` `TileLeaf` 规范流式解析；支持 `--max-tiles` 有限验证。
+
   * **窗口定位与三步裁剪**：二分查找定位回溯起始 Tile（常规 200 天，Let's Encrypt 90 天）；逐 Tile 即时释放内存，依次剔除过期证书、预证书（`entry_type == 1` 或含 Poison OID）及公有云/CDN 默认分配后缀（泛域名剥离前导 `*.`）。
+
   * **动态交集与配额**：由 `internal/ct/sql/intersect_zones.sql` 完成关联——已覆盖 TLD 要求 `eTLD+1` 精确命中 `zones.parquet`，未覆盖 TLD 按主域限最多保留 20 个子域，分片内去重输出。
 
 ### 3.3 阶段 3：`finalize`
 
 * **做什么**：跨分片全局去重并执行公网 DNS 存活探活，发布最终交付包。
+
 * **怎么做与关键约束**：
+
   * **Out-of-Core 去重**：通过 `cmd/harvester/sql/finalize.sql` 对全部 `shard_*.jsonl.zst` 按 `hostname` 全局去重并落盘临时文件，Go 流式分批读取（禁止全量读入内存）。
+
   * **公网探活策略**：使用 `miekg/dns` 负载均衡查询可配置上游 DNS（默认 `1.1.1.1`、`8.8.8.8`、`9.9.9.9`）；采用 IPv4 优先（`A` 无有效结果再查 `AAAA`），通过 `net/netip` 严格拒绝私网、回环、CGNAT、链路本地、保留与多播地址。
+
   * **死主域缓存边界**：仅当 `eTLD+1` 主域自身（`host == apex`）返回 `NXDOMAIN` 时才标记为死主域，子域 `NXDOMAIN` 绝不拉黑同主域下其他兄弟子域。
 
 ## 4. 边缘探测层设计（阶段 4，`cmd/prober`）
@@ -82,40 +99,44 @@
 ### 4.1 传输与响应分类机制（`internal/probe`）
 
 * **会话级 DNS Pinning**：复用 `internal/dns` 的独立上游 DNS 与公网校验（不读系统 `resolv.conf`），单站点会话内维护 `hostname → []netip.Addr` 映射；允许同 `eTLD+1` 跨子域重定向，阻断跨主域跳转与私网 DNS 重绑定。单连接超时 `1.5s`，单请求超时 `4s`。
+
 * **两级并发与 CDN 豁免**：全局并发默认 `256`（Windows 可调至 `512`），普通单 IP 限 `2` 并发；命中 Cloudflare / Fastly / AWS CloudFront 共享网段时豁免单 IP 限流。
+
 * **响应分类与极速截断**：统一区分正常响应（`OK`）、WAF 挑战（`WAFChallenge`，如 `cf-mitigated: challenge` 或标准挑战页特征）、临时限流（`RateLimited`，`429`/`503`）与网络瞬态错误（`NetworkError`）；非挑战页且非 JSON 响应读满 `4 KiB` 即刻关闭流；正常响应上限 `512 KiB`，白名单保留响应头（绝不存 `Set-Cookie`）。
+
 * **泛解析抑制与 WAF 例外**：非目标泛解析主域拉黑 `900s`；命中 `WAFChallenge` 时**绝不写入泛解析黑名单**，也绝不进入重试队列空转。
 
 ### 4.2 跨版本五步递进识别状态机（`internal/evaluate`）
 
 规则基线：`gpt-share-20261127140856-v4`（基于 `jurieo/gpt-share-server:20261127140856` 镜像实测，所有 JSON 解析均使用防重复键解码器）。所有 4 套前端主题（`laike`、`pastel`、`user`、`user-new`）共享同一套 `/frontend-api/*` 协议，以**协议特征 + 跨版本静态结构 + 稳定图标哈希**为核心总特征：
 
-| 步骤 | 请求路径 | 核心判定逻辑 | 熔断 / 流转行为 |
-| :--- | :--- | :--- | :--- |
-| **1** | `GET /frontend-api/getConfig` | 校验 `code == 1`、`backendVersion`（14 位时间戳）及专有配置字段（注册/支付/通知开关） | 遇 `WAFChallenge` 立即返回 `WAF`；常规非 JSON 且前 `4 KiB` 不含 `gpt`/`share`/`laike`/`pastel` 时立即熔断为 `Unknown` |
-| **2** | `GET /frontend-api/getLoginConfig` | 补充登录/注册/微信开关与当前主题 `theme`，在 `getConfig` 单路径受限时兜底确认 | 遇 `WAFChallenge` 立即返回 `WAF`；否则继续校验 |
-| **3** | 跨版本静态特征（`/laike/index.html`、`/list.js`、`/laike/logo.svg`） | 优先校验内容结构（`localStorage.getItem('laike_theme')` + `/laike/assets/`；`/list.js` 前 `4 KiB` 含 `isEnabledVoice` 与 `/frontend-api/`）及稳定图标哈希（`/laike/logo.svg` `454` B `f6005b45...`），多版本精确哈希作加分项 | 强特征辅助确认 |
-| **4** | `GET /frontend-api/getOfficialStatus` | 同时包含 `chatgptStatus`、`claudeStatus`、`claudeCodeStatus`、`grokStatus` 且取值为标准状态枚举 | 高置信度辅助确认 |
-| **5** | `GET /frontend-api/getSubType` | 核验公开可购套餐（`code == 1` 且含有效套餐数组）或识别未登录标准信封（`code == -1`） | 结合身份与可用性输出最终五态结论 |
+| 步骤 | 请求路径 | 核心判定逻辑 | 熔断 / 流转行为 | 
+| ----- | ----- | ----- | ----- | 
+| **1** | `GET /frontend-api/getConfig` | 校验 `code == 1`、`backendVersion`（14 位时间戳）及专有配置字段（注册/支付/通知开关） | 遇 `WAFChallenge` 立即返回 `WAF`；常规非 JSON 且前 `4 KiB` 不含 `gpt`/`share`/`laike`/`pastel` 时立即熔断为 `Unknown` | 
+| **2** | `GET /frontend-api/getLoginConfig` | 补充登录/注册/微信开关与当前主题 `theme`，在 `getConfig` 单路径受限时兜底确认 | 遇 `WAFChallenge` 立即返回 `WAF`；否则继续校验 | 
+| **3** | 跨版本静态特征（`/laike/index.html`、`/list.js`、`/laike/logo.svg`） | 优先校验内容结构（`localStorage.getItem('laike_theme')` + `/laike/assets/`；`/list.js` 前 `4 KiB` 含 `isEnabledVoice` 与 `/frontend-api/`）及稳定图标哈希（`/laike/logo.svg` `454` B `f6005b45...`），多版本精确哈希作加分项 | 强特征辅助确认 | 
+| **4** | `GET /frontend-api/getOfficialStatus` | 同时包含 `chatgptStatus`、`claudeStatus`、`claudeCodeStatus`、`grokStatus` 且取值为标准状态枚举 | 高置信度辅助确认 | 
+| **5** | `GET /frontend-api/getSubType` | 核验公开可购套餐（`code == 1` 且含有效套餐数组）或识别未登录标准信封（`code == -1`） | 结合身份与可用性输出最终五态结论 | 
 
 ### 4.3 五态判定、纯 Go SQLite 存储与 Windows 适配（`internal/store`）
 
-| 状态标记（`verdict`） | 含义 | 是否落库 | 说明 |
-| :--- | :--- | :--- | :--- |
-| **`PublicPurchaseCandidate`** | 身份已确认，且开放注册或存在公开可购套餐 | 落库 | 主目标名单 |
-| **`NeedsReview`** | 身份已确认，但受限（如未登录无法查看套餐） | 落库 | 保留证据待人工复核 |
-| **`WAF`** | 命中 Cloudflare 等 WAF 挑战页拦截 | 落库（支持 `--skip-waf-store` 开关） | 遇盾即停，记录 `reason`（如 `cloudflare_challenge`） |
-| **`Blocked`** | 非 WAF 挑战类的明确访问拒绝（如常规 `403`/`451`） | 落库 | 与 `WAF` 分离，便于定位拦截原因 |
-| **`Unknown`** | 干净的负面证据，确认为非目标站点 | **绝不落库** | 避免噪音写入本地库 |
+| 状态标记（`verdict`） | 含义 | 是否落库 | 说明 | 
+| ----- | ----- | ----- | ----- | 
+| **`PublicPurchaseCandidate`** | 身份已确认，且开放注册或存在公开可购套餐 | 落库 | 主目标名单 | 
+| **`NeedsReview`** | 身份已确认，但受限（如未登录无法查看套餐） | 落库 | 保留证据待人工复核 | 
+| **`WAF`** | 命中 Cloudflare 等 WAF 挑战页拦截 | 落库（支持 `--skip-waf-store` 开关） | 遇盾即停，记录 `reason`（如 `cloudflare_challenge`） | 
+| **`Blocked`** | 非 WAF 挑战类的明确访问拒绝（如常规 `403`/`451`） | 落库 | 与 `WAF` 分离，便于定位拦截原因 | 
+| **`Unknown`** | 干净的负面证据，确认为非目标站点 | **绝不落库** | 避免噪音写入本地库 | 
 
 * **纯 Go SQLite（`modernc.org/sqlite`，WAL 模式）**：包含 `results`（按 `verdict` 建索引，记录 `reason` 与证据 JSON）、`probe_jobs`（瞬态重试队列，最多 3 次指数退避，尊重 `Retry-After` 并显式识别 Windows `WSAENOBUFS`）、`scan_progress`（支持 `--resume` 断点续跑）。
+
 * **导出与优雅退出**：`prober export` 支持按 `--verdict` 导出 JSONL/CSV；入口通过 `signal.NotifyContext` 捕获 `SIGINT`/`SIGTERM` 安全提交 WAL 并显式关闭全部句柄。
 
 ## 5. 仓库结构、CI/CD 与工程红线
 
 ### 5.1 仓库结构映射
 
-```text
+```
 gpt-share-scout/
 ├── cmd/
 │   ├── harvester/                  # 阶段 1~3 云端入口及 finalize.sql
@@ -133,14 +154,21 @@ gpt-share-scout/
 ├── .github/workflows/              # release.yml（双平台构建发版）与 harvest.yml（零编译普查）
 ├── AGENTS.md                       # 开发规范、编码红线与本地校验约定
 └── Makefile                        # 统一质量门禁（make verify）
+
 ```
 
 ### 5.2 CI/CD 与质量门禁
 
 * **双平台构建与零编译运行分离**：`.github/workflows/release.yml` 固定 `go-version: '1.23.x'`，打 `v*` Tag 时运行门禁并同时编译发布 `harvester-linux-amd64` 与 `prober-windows-amd64.exe`；`.github/workflows/harvest.yml` 仅手动触发（支持 `release_tag`、`max_zones`、`max_lines_per_zone`、`max_tiles`），零 checkout、零编译、零 Artifact，自动定位最新 `v*` Release 二进制。
+
 * **四条不可违背的编码红线**（详见 `AGENTS.md`，由 `make verify` 强制校验）：
+
   1. **Context 贯穿**：所有网络请求与外部进程调用首个参数必须为 `ctx context.Context` 并显式控制超时。
+
   2. **零错误吞没与零句柄泄漏**：禁止丢弃 `error`，所有响应体、流、数据库与文件句柄必须显式关闭。
+
   3. **禁用默认 HTTP 客户端**：统一使用带自定义 Dial、TLS 与响应头超时的 `http.Client`。
+
   4. **全链路 Out-of-Core 与跨环境洁净**：大数据处理禁止全量载入 Go 内存；调用 DuckDB 子进程剔除 `CODEX_CI`；代码与脚本不硬编码 `.local/` 路径。
+
 * **本地验收入口**：提交前运行 `make verify`（格式化、静态检查、竞态单测与双平台静态构建）与 `bash scripts/e2e_local.sh`。

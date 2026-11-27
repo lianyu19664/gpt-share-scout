@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>gpt-share-scout Prober 控制台</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f1f5f9; --muted: #94a3b8;
+      --green: #22c55e; --amber: #f59e0b; --purple: #a855f7; --red: #ef4444; --slate: #64748b; --blue: #3b82f6;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Segoe UI", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); line-height: 1.5; }
+    .wrap { max-width: 1220px; margin: 0 auto; padding: 20px; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+    h1 { margin: 0; font-size: 20px; font-weight: 600; }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border); }
+    .badge.running { color: var(--green); border-color: var(--green); }
+    .badge.idle { color: var(--muted); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-val { font-size: 24px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .c-green { color: var(--green); } .c-amber { color: var(--amber); } .c-purple { color: var(--purple); }
+    .c-red { color: var(--red); } .c-blue { color: var(--blue); } .c-slate { color: var(--slate); }
+    .panel { display: grid; grid-template-columns: 360px 1fr; gap: 16px; }
+    @media (max-width: 900px) { .panel { grid-template-columns: 1fr; } }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+    input[type="text"], input[type="number"], select {
+      width: 100%; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border);
+      background: #0b1220; color: var(--text); font-size: 13px;
+    }
+    .row { display: flex; gap: 10px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+    .chk { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text); margin: 0; }
+    button {
+      padding: 8px 14px; border-radius: 6px; border: none; font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    .btn-primary { background: var(--blue); color: #fff; }
+    .btn-danger { background: var(--red); color: #fff; }
+    .btn-ghost { background: #0b1220; color: var(--text); border: 1px solid var(--border); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .p-PublicPurchaseCandidate { background: rgba(34,197,94,.18); color: var(--green); }
+    .p-NeedsReview { background: rgba(245,158,11,.18); color: var(--amber); }
+    .p-WAF { background: rgba(168,85,247,.18); color: var(--purple); }
+    .p-Blocked { background: rgba(239,68,68,.18); color: var(--red); }
+    .msg { font-size: 12px; color: var(--amber); margin-top: 8px; min-height: 18px; }
+    .table-wrap { max-height: 460px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>gpt-share-scout 边缘探测控制台</h1>
+      <span id="statusBadge" class="badge idle">空闲</span>
+    </header>
+
+    <div class="grid">
+      <div class="card"><div class="kpi-label">已扫描总数</div><div id="kScanned" class="kpi-val c-blue">0</div></div>
+      <div class="card"><div class="kpi-label">实时速率 (hosts/s)</div><div id="kRate" class="kpi-val">0.0</div></div>
+      <div class="card"><div class="kpi-label">活跃并发 / 重试队列</div><div id="kWorkers" class="kpi-val">0 / 0</div></div>
+      <div class="card"><div class="kpi-label">PublicPurchaseCandidate</div><div id="kBuy" class="kpi-val c-green">0</div></div>
+      <div class="card"><div class="kpi-label">NeedsReview</div><div id="kReview" class="kpi-val c-amber">0</div></div>
+      <div class="card"><div class="kpi-label">WAF 拦截</div><div id="kWAF" class="kpi-val c-purple">0</div></div>
+      <div class="card"><div class="kpi-label">Blocked / Unknown</div><div id="kOther" class="kpi-val c-slate">0 / 0</div></div>
+    </div>
+
+    <div class="panel">
+      <div class="card">
+        <h2 style="margin:0 0 8px;font-size:15px;">任务配置与控制</h2>
+        <label>交付包路径 (--input)</label>
+        <input id="fInput" type="text" placeholder="例如 harvest_45990670347.jsonl.zst" />
+        <label>SQLite 数据库路径 (--db)</label>
+        <input id="fDB" type="text" value="prober.db" />
+        <div class="row">
+          <div style="flex:1">
+            <label>全局并发数</label>
+            <input id="fConc" type="number" value="256" min="1" max="1024" />
+          </div>
+          <div style="flex:1">
+            <label>最大扫描数 (0=不限)</label>
+            <input id="fMax" type="number" value="0" min="0" />
+          </div>
+        </div>
+        <label>上游 DNS（逗号分隔，留空用默认）</label>
+        <input id="fDNS" type="text" placeholder="1.1.1.1:53,8.8.8.8:53,9.9.9.9:53" />
+        <div class="row">
+          <label class="chk"><input id="fResume" type="checkbox" checked /> 断点续跑 (--resume)</label>
+          <label class="chk"><input id="fSkipWAF" type="checkbox" /> 不落库 WAF</label>
+        </div>
+        <div class="row" style="margin-top:14px;">
+          <button id="btnStart" class="btn-primary" onclick="startTask()">开始探测</button>
+          <button id="btnStop" class="btn-danger" onclick="stopTask()" disabled>优雅停止</button>
+        </div>
+        <div id="errMsg" class="msg"></div>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:16px 0;" />
+        <h2 style="margin:0 0 8px;font-size:15px;">结果导出</h2>
+        <div class="row">
+          <select id="expVerdict" style="flex:1">
+            <option value="">全部已落库状态</option>
+            <option value="PublicPurchaseCandidate">PublicPurchaseCandidate</option>
+            <option value="NeedsReview">NeedsReview</option>
+            <option value="WAF">WAF</option>
+            <option value="Blocked">Blocked</option>
+          </select>
+          <select id="expFormat" style="width:96px">
+            <option value="csv">CSV</option>
+            <option value="jsonl">JSONL</option>
+          </select>
+        </div>
+        <div class="row">
+          <button class="btn-ghost" onclick="exportData()">下载导出文件</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h2 style="margin:0;font-size:15px;">实时命中与拦截流（最近 100 条非 Unknown）</h2>
+          <select id="tblFilter" style="width:190px" onchange="renderTable()">
+            <option value="">全部状态</option>
+            <option value="PublicPurchaseCandidate">PublicPurchaseCandidate</option>
+            <option value="NeedsReview">NeedsReview</option>
+            <option value="WAF">WAF</option>
+            <option value="Blocked">Blocked</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>时间</th><th>域名</th><th>状态</th><th>版本 / 主题</th><th>原因</th></tr>
+            </thead>
+            <tbody id="recentBody">
+              <tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无记录，点击左侧“开始探测”启动任务</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let latestState = null;
+
+    function esc(s) {
+      return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function applyState(st) {
+      latestState = st;
+      const badge = document.getElementById('statusBadge');
+      badge.textContent = st.running ? '运行中' : '空闲';
+      badge.className = 'badge ' + (st.running ? 'running' : 'idle');
+      document.getElementById('btnStart').disabled = st.running;
+      document.getElementById('btnStop').disabled = !st.running;
+
+      document.getElementById('kScanned').textContent = st.scanned;
+      document.getElementById('kRate').textContent = (st.rate_per_sec || 0).toFixed(1);
+      document.getElementById('kWorkers').textContent = `${st.active_workers} / ${st.retry_scheduled}`;
+      document.getElementById('kBuy').textContent = st.public_purchase_candidate;
+      document.getElementById('kReview').textContent = st.needs_review;
+      document.getElementById('kWAF').textContent = st.waf;
+      document.getElementById('kOther').textContent = `${st.blocked} / ${st.unknown}`;
+      if (st.last_error) {
+        document.getElementById('errMsg').textContent = st.last_error;
+      }
+      renderTable();
+    }
+
+    function renderTable() {
+      const tbody = document.getElementById('recentBody');
+      if (!latestState || !latestState.recent || latestState.recent.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无非 Unknown 记录</td></tr>';
+        return;
+      }
+      const filter = document.getElementById('tblFilter').value;
+      const rows = latestState.recent.filter(r => !filter || r.verdict === filter);
+      if (rows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted);text-align:center;">当前筛选条件下暂无记录</td></tr>';
+        return;
+      }
+      tbody.innerHTML = rows.map(r => `
+        <tr>
+          <td style="color:var(--muted);white-space:nowrap;">${esc(r.time)}</td>
+          <td>${esc(r.hostname)}</td>
+          <td><span class="pill p-${esc(r.verdict)}">${esc(r.verdict)}</span></td>
+          <td>${esc([r.backend_version, r.theme].filter(Boolean).join(' / ') || '-')}</td>
+          <td style="color:var(--muted);">${esc(r.reason)}</td>
+        </tr>
+      `).join('');
+    }
+
+    async function startTask() {
+      document.getElementById('errMsg').textContent = '';
+      const payload = {
+        input: document.getElementById('fInput').value.trim(),
+        db: document.getElementById('fDB').value.trim() || 'prober.db',
+        concurrency: parseInt(document.getElementById('fConc').value, 10) || 256,
+        max_hosts: parseInt(document.getElementById('fMax').value, 10) || 0,
+        dns_servers: document.getElementById('fDNS').value.trim(),
+        resume: document.getElementById('fResume').checked,
+        skip_waf_store: document.getElementById('fSkipWAF').checked,
+      };
+      const res = await fetch('/api/start', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        document.getElementById('errMsg').textContent = await res.text();
+      }
+    }
+
+    async function stopTask() {
+      const res = await fetch('/api/stop', { method: 'POST' });
+      if (!res.ok) {
+        document.getElementById('errMsg').textContent = await res.text();
+      }
+    }
+
+    function exportData() {
+      const db = encodeURIComponent(document.getElementById('fDB').value.trim() || 'prober.db');
+      const verdict = encodeURIComponent(document.getElementById('expVerdict').value);
+      const format = encodeURIComponent(document.getElementById('expFormat').value);
+      window.location.href = `/api/export?db=${db}&verdict=${verdict}&format=${format}`;
+    }
+
+    const es = new EventSource('/api/events');
+    es.onmessage = ev => {
+      try { applyState(JSON.parse(ev.data)); } catch (_) {}
+    };
+    fetch('/api/state').then(r => r.json()).then(applyState).catch(() => {});
+  </script>
+</body>
+</html>
