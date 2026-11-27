@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/publicsuffix"
@@ -261,13 +262,69 @@ func streamTiles(ctx context.Context, client *http.Client, monitoringURL string,
 			endTile = maxEnd
 		}
 	}
+	workers := cfg.Concurrency
+	if workers <= 0 {
+		workers = 16
+	}
+	total := endTile - firstTile + 1
+	if uint64(workers) > total {
+		workers = int(total)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan uint64, workers*2)
+	var cbMu sync.Mutex
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
+	safeCallback := func(entry TileEntry) error {
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		return callback(entry)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for tile := range jobs {
+				if runCtx.Err() != nil {
+					return
+				}
+				partial := tile == lastTile && treeSize%tileWidth != 0
+				if err := fetchTileStream(runCtx, client, monitoringURL, tile, partial, treeSize, safeCallback); err != nil {
+					recordErr(err)
+					return
+				}
+			}
+		}()
+	}
+
 	for tile := firstTile; tile <= endTile; tile++ {
-		partial := tile == lastTile && treeSize%tileWidth != 0
-		if err := fetchTileStream(ctx, client, monitoringURL, tile, partial, treeSize, callback); err != nil {
-			return err
+		select {
+		case jobs <- tile:
+		case <-runCtx.Done():
+			break
+		}
+		if runCtx.Err() != nil {
+			break
 		}
 	}
-	return nil
+	close(jobs)
+	wg.Wait()
+	return firstErr
 }
 
 func findFirstTile(ctx context.Context, client *http.Client, monitoringURL string, endTile, lastTile, treeSize uint64, cutoff time.Time) (uint64, bool, error) {

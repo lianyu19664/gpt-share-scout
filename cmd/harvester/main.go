@@ -111,6 +111,7 @@ func runScanShard(ctx context.Context, args []string) error {
 	logURL := flags.String("log-url", "", "CT monitoring URL")
 	zonesParquet := flags.String("zones-parquet", "zones.parquet", "zones parquet path")
 	maxTiles := flags.Int("max-tiles", 0, "maximum CT data tiles to fetch, or zero for unlimited")
+	tileConcurrency := flags.Int("tile-concurrency", 16, "concurrent CT tile workers per shard")
 	out := flags.String("out", "", "output JSONL Zstandard path")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -127,7 +128,7 @@ func runScanShard(ctx context.Context, args []string) error {
 	if *out == "" {
 		*out = "shard_" + safeName(*shardName) + ".jsonl.zst"
 	}
-	if err := ct.ProcessShard(ctx, ct.Config{ZonesParquet: *zonesParquet, MaxTiles: *maxTiles}, ct.Shard{
+	if err := ct.ProcessShard(ctx, ct.Config{ZonesParquet: *zonesParquet, MaxTiles: *maxTiles, Concurrency: *tileConcurrency}, ct.Shard{
 		Name:          *shardName,
 		MonitoringURL: *logURL,
 		LetsEncrypt:   isLetsEncryptShard(*shardName, *logURL),

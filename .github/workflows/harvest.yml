@@ -159,6 +159,7 @@ jobs:
 
   finalize:
     needs: [prepare, scan]
+    if: always() && needs.prepare.result == 'success' && (needs.scan.result == 'success' || needs.scan.result == 'failure')
     runs-on: ubuntu-latest
     steps:
       - name: Free runner disk space
@@ -192,6 +193,9 @@ jobs:
           mkdir -p release-assets
           if gh release view "$BATCH_TAG" --json assets --jq '.assets[].name' | grep -q '^shard_.*[.]jsonl[.]zst$'; then
             gh release download "$BATCH_TAG" --pattern 'shard_*.jsonl.zst' --dir release-assets
+          else
+            echo "No shard_*.jsonl.zst assets found to finalize" >&2
+            exit 1
           fi
       - name: Finalize DNS harvest and publish result
         env:
