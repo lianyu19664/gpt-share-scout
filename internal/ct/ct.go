@@ -380,11 +380,7 @@ func FetchCheckpoint(ctx context.Context, client *http.Client, monitoringURL str
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return Checkpoint{}, fmt.Errorf("create checkpoint request: %w", err)
-	}
-	resp, err := client.Do(req)
+	resp, err := doGETWithRetry(requestCtx, client, endpoint, false)
 	if err != nil {
 		return Checkpoint{}, fmt.Errorf("get checkpoint: %w", err)
 	}
@@ -470,36 +466,77 @@ func fetchTile(ctx context.Context, client *http.Client, monitoringURL string, t
 	return entries, nil
 }
 
+const staticCTUserAgent = "gpt-share-scout/1.0 (+https://github.com/lianyu19664/gpt-share-scout)"
+
+func retryDelay(resp *http.Response, attempt int) time.Duration {
+	if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
+		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+			if secs > 30 {
+				secs = 30
+			}
+			return time.Duration(secs) * time.Second
+		}
+	}
+	return time.Duration(1<<attempt) * time.Second
+}
+
+func isRetryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests ||
+		code == http.StatusBadGateway ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusGatewayTimeout
+}
+
+func doGETWithRetry(ctx context.Context, client *http.Client, endpoint string, noCache bool) (*http.Response, error) {
+	const maxAttempts = 5
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return nil, fmt.Errorf("create request: %w", err)
+		}
+		req.Header.Set("User-Agent", staticCTUserAgent)
+		if noCache {
+			req.Header.Set("Cache-Control", "no-cache")
+			req.Header.Set("Pragma", "no-cache")
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if !isRetryableStatus(resp.StatusCode) || attempt == maxAttempts-1 {
+			return resp, nil
+		}
+		delay := retryDelay(resp, attempt)
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			return nil, fmt.Errorf("close retryable response body: %w", closeErr)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, fmt.Errorf("exhausted retries for %s", endpoint)
+}
+
 func fetchTileStream(ctx context.Context, client *http.Client, monitoringURL string, tile uint64, partial bool, treeSize uint64, callback func(TileEntry) error) (retErr error) {
-	path := staticTilePath(tile, partial, tileWidth)
-	endpoint, err := joinURL(monitoringURL, path)
-	if err != nil {
-		return fmt.Errorf("tile %d URL: %w", tile, err)
-	}
-	requestCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return fmt.Errorf("create tile %d request: %w", tile, err)
-	}
+	reqPath := staticTilePath(tile, false, tileWidth)
 	if partial {
 		width := treeSize % tileWidth
 		if width == 0 {
 			width = tileWidth
 		}
-		reqPath := staticTilePath(tile, true, width)
-		endpoint, err = joinURL(monitoringURL, reqPath)
-		if err != nil {
-			return fmt.Errorf("partial tile %d URL: %w", tile, err)
-		}
-		req, err = http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			return fmt.Errorf("create partial tile %d request: %w", tile, err)
-		}
-		req.Header.Set("Cache-Control", "no-cache")
-		req.Header.Set("Pragma", "no-cache")
+		reqPath = staticTilePath(tile, true, width)
 	}
-	resp, err := client.Do(req)
+	endpoint, err := joinURL(monitoringURL, reqPath)
+	if err != nil {
+		return fmt.Errorf("tile %d URL: %w", tile, err)
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
+	resp, err := doGETWithRetry(requestCtx, client, endpoint, partial)
 	if err != nil {
 		return fmt.Errorf("get tile %d: %w", tile, err)
 	}
