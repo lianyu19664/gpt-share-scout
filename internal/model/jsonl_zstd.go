@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -126,6 +127,14 @@ type JSONLZstdReader struct {
 // NewJSONLZstdReader opens path and returns a streaming JSONL Zstandard
 // reader. The context is checked before opening the input file.
 func NewJSONLZstdReader(ctx context.Context, path string) (*JSONLZstdReader, error) {
+	return NewJSONLZstdReaderWithKey(ctx, path, "")
+}
+
+// NewJSONLZstdReaderWithKey opens path and returns a streaming JSONL Zstandard
+// reader. If path ends with ".enc" or passphrase is non-empty, the stream is
+// transparently decrypted using OpenSSL AES-256-CBC + PBKDF2 without writing
+// plaintext to disk.
+func NewJSONLZstdReaderWithKey(ctx context.Context, path, passphrase string) (*JSONLZstdReader, error) {
 	if err := contextError(ctx); err != nil {
 		return nil, fmt.Errorf("open zstd jsonl reader %q: %w", path, err)
 	}
@@ -134,7 +143,23 @@ func NewJSONLZstdReader(ctx context.Context, path string) (*JSONLZstdReader, err
 	if err != nil {
 		return nil, fmt.Errorf("open zstd jsonl input %q: %w", path, err)
 	}
-	decoder, err := zstd.NewReader(file)
+	var stream io.Reader = file
+	if strings.HasSuffix(strings.ToLower(path), ".enc") || strings.TrimSpace(passphrase) != "" {
+		key := strings.TrimSpace(passphrase)
+		if key == "" {
+			key = strings.TrimSpace(os.Getenv("ARTIFACT_KEY"))
+		}
+		decReader, decErr := NewOpenSSLDecryptReader(file, key)
+		if decErr != nil {
+			closeErr := file.Close()
+			if closeErr != nil {
+				return nil, fmt.Errorf("initialize encrypted zstd jsonl reader %q: %w", path, errors.Join(decErr, fmt.Errorf("close input file: %w", closeErr)))
+			}
+			return nil, fmt.Errorf("initialize encrypted zstd jsonl reader %q: %w", path, decErr)
+		}
+		stream = decReader
+	}
+	decoder, err := zstd.NewReader(stream)
 	if err != nil {
 		closeErr := file.Close()
 		if closeErr != nil {

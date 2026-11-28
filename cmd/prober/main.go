@@ -74,7 +74,8 @@ func runUI(ctx context.Context, args []string) error {
 
 func runProbeCLI(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
-	inputPath := flags.String("input", "", "input harvest_<run_id>.jsonl.zst path")
+	inputPath := flags.String("input", "", "input harvest_<run_id>.jsonl.zst or .jsonl.zst.enc path")
+	decryptKey := flags.String("decrypt-key", "", "AES-256-CBC passphrase for .enc harvest input (defaults to ARTIFACT_KEY env)")
 	dbPath := flags.String("db", "prober.db", "SQLite database path")
 	concurrency := flags.Int("concurrency", 256, "maximum concurrent probes")
 	dnsServers := flags.String("dns-servers", "", "comma-separated upstream DNS servers (host:port)")
@@ -89,6 +90,7 @@ func runProbeCLI(ctx context.Context, args []string) error {
 	}
 	cfg := ui.RunConfig{
 		Input:        *inputPath,
+		DecryptKey:   *decryptKey,
 		DB:           *dbPath,
 		Concurrency:  *concurrency,
 		DNSServers:   *dnsServers,
@@ -133,7 +135,7 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 		return err
 	}
 
-	reader, err := model.NewJSONLZstdReader(ctx, filepath.Clean(cfg.Input))
+	reader, err := model.NewJSONLZstdReaderWithKey(ctx, filepath.Clean(cfg.Input), cfg.DecryptKey)
 	if err != nil {
 		return fmt.Errorf("open harvest input: %w", err)
 	}

@@ -28,6 +28,7 @@ var webAssets embed.FS
 // RunConfig carries parameters submitted by the UI to start a probe run.
 type RunConfig struct {
 	Input        string `json:"input"`
+	DecryptKey   string `json:"decrypt_key"`
 	DB           string `json:"db"`
 	Concurrency  int    `json:"concurrency"`
 	DNSServers   string `json:"dns_servers"`
