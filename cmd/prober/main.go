@@ -228,7 +228,7 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 			writeCtx := ctx
 			if writeCtx.Err() != nil {
 				var cancel context.CancelFunc
-				writeCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+				writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer cancel()
 			}
 			if saveErr := st.SaveResultsBatch(writeCtx, batch, cfg.SkipWAFStore); saveErr != nil {

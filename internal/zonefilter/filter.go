@@ -197,12 +197,6 @@ func Build(hashes []uint64, coveredTLDs []string) (*Filter, error) {
 				f.Fingerprints[h2] = fp ^ f.Fingerprints[h0] ^ f.Fingerprints[h1]
 			}
 		}
-		// Release peeling scratch buffers before returning.
-		t2count = nil
-		t2hash = nil
-		alone = nil
-		reverseOrder = nil
-		reverseH = nil
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		fmt.Fprintf(os.Stderr, "zonefilter: built Binary Fuse16 for %d unique apexes (%d covered TLDs, %d fingerprints, %.1f MiB alloc) in %s\n",
