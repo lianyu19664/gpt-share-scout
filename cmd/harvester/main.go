@@ -25,6 +25,11 @@ import (
 //go:embed sql/finalize.sql
 var sqlTemplates embed.FS
 
+const (
+	defaultTilesPerShard = 250000
+	maxMatrixShards      = 240
+)
+
 func main() {
 	ctx := context.Background()
 	if err := run(ctx, os.Args[1:]); err != nil {
@@ -65,13 +70,15 @@ func runPrepareZones(ctx context.Context, args []string) error {
 	logListURL := flags.String("log-list-url", zones.DefaultLogListURL, "Chrome CT log list URL")
 	maxZones := flags.Int("max-zones", 0, "maximum zones to stream, or zero for unlimited")
 	maxLines := flags.Int("max-lines-per-zone", 0, "maximum lines per zone, or zero for unlimited")
+	tilesPerShard := flags.Uint64("tiles-per-shard", defaultTilesPerShard, "maximum CT tiles per matrix sub-shard, or zero to disable splitting")
+	maxTiles := flags.Int("max-tiles", 0, "maximum CT tiles per log when planning sub-shards, or zero for unlimited")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return fmt.Errorf("parse prepare-zones flags: %w", err)
 	}
-	if *maxZones < 0 || *maxLines < 0 {
+	if *maxZones < 0 || *maxLines < 0 || *maxTiles < 0 {
 		return fmt.Errorf("prepare-zones bounds must be non-negative")
 	}
 	configuredZones := splitComma(*zoneURLs)
@@ -90,6 +97,16 @@ func runPrepareZones(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("prepare zones: %w", err)
 	}
+	if len(result.Shards) > 0 && *tilesPerShard > 0 {
+		planned := expandShardMatrix(ctx, result.Shards, *tilesPerShard, *maxTiles)
+		if len(planned) > 0 {
+			matrixJSON, err := json.Marshal(planned)
+			if err != nil {
+				return fmt.Errorf("encode planned shard matrix: %w", err)
+			}
+			result.MatrixJSON = matrixJSON
+		}
+	}
 	if *runID != "" {
 		if err := writeMatrixFile(result.MatrixJSON, *runID); err != nil {
 			return err
@@ -103,6 +120,62 @@ func runPrepareZones(ctx context.Context, args []string) error {
 	return nil
 }
 
+func expandShardMatrix(ctx context.Context, shards []zones.Shard, tilesPerShard uint64, maxTiles int) []ct.PlannedShard {
+	type shardBounds struct {
+		shard     ct.Shard
+		treeSize  uint64
+		startTile uint64
+		endTile   uint64
+		planned   bool
+	}
+	bounds := make([]shardBounds, 0, len(shards))
+	for _, s := range shards {
+		ctShard := ct.Shard{
+			Name:          s.Name,
+			LogURL:        s.LogURL,
+			MonitoringURL: s.MonitoringURL,
+			Provider:      s.Provider,
+			LetsEncrypt:   isLetsEncryptShard(s.Name, s.MonitoringURL),
+		}
+		parts, err := ct.PlanShardRanges(ctx, ct.Config{MaxTiles: maxTiles}, ctShard, 0)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "warning: plan ranges for shard %q failed (%v); falling back to single shard\n", s.Name, err)
+			bounds = append(bounds, shardBounds{shard: ctShard})
+			continue
+		}
+		if len(parts) == 0 {
+			continue
+		}
+		bounds = append(bounds, shardBounds{
+			shard:     ctShard,
+			treeSize:  parts[0].TreeSize,
+			startTile: parts[0].StartTile,
+			endTile:   parts[0].EndTile,
+			planned:   true,
+		})
+	}
+	step := tilesPerShard
+	for {
+		planned := make([]ct.PlannedShard, 0, len(bounds))
+		for _, b := range bounds {
+			if !b.planned {
+				planned = append(planned, ct.PlannedShard{
+					Name:          b.shard.Name,
+					LogURL:        b.shard.LogURL,
+					MonitoringURL: b.shard.MonitoringURL,
+					Provider:      b.shard.Provider,
+				})
+				continue
+			}
+			planned = append(planned, ct.SplitTileRange(b.shard, b.treeSize, b.startTile, b.endTile, step)...)
+		}
+		if len(planned) <= maxMatrixShards || step == 0 {
+			return planned
+		}
+		step *= 2
+	}
+}
+
 func runScanShard(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("scan-shard", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
@@ -111,7 +184,10 @@ func runScanShard(ctx context.Context, args []string) error {
 	logURL := flags.String("log-url", "", "CT monitoring URL")
 	zonesParquet := flags.String("zones-parquet", "zones.parquet", "zones parquet path")
 	maxTiles := flags.Int("max-tiles", 0, "maximum CT data tiles to fetch, or zero for unlimited")
-	tileConcurrency := flags.Int("tile-concurrency", 16, "concurrent CT tile workers per shard")
+	tileConcurrency := flags.Int("tile-concurrency", 32, "concurrent CT tile workers per shard")
+	startTile := flags.Uint64("start-tile", 0, "inclusive start CT tile index for sub-shard range")
+	endTile := flags.Uint64("end-tile", 0, "inclusive end CT tile index for sub-shard range")
+	treeSize := flags.Uint64("tree-size", 0, "pinned CT checkpoint tree size for sub-shard range")
 	out := flags.String("out", "", "output JSONL Zstandard path")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -128,7 +204,19 @@ func runScanShard(ctx context.Context, args []string) error {
 	if *out == "" {
 		*out = "shard_" + safeName(*shardName) + ".jsonl.zst"
 	}
-	if err := ct.ProcessShard(ctx, ct.Config{ZonesParquet: *zonesParquet, MaxTiles: *maxTiles, Concurrency: *tileConcurrency}, ct.Shard{
+	hasRange := *treeSize > 0
+	if hasRange && *startTile > *endTile {
+		return fmt.Errorf("scan-shard --start-tile (%d) exceeds --end-tile (%d)", *startTile, *endTile)
+	}
+	if err := ct.ProcessShard(ctx, ct.Config{
+		ZonesParquet: *zonesParquet,
+		MaxTiles:     *maxTiles,
+		Concurrency:  *tileConcurrency,
+		StartTile:    *startTile,
+		EndTile:      *endTile,
+		TreeSize:     *treeSize,
+		HasRange:     hasRange,
+	}, ct.Shard{
 		Name:          *shardName,
 		MonitoringURL: *logURL,
 		LetsEncrypt:   isLetsEncryptShard(*shardName, *logURL),

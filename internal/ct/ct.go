@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/publicsuffix"
@@ -33,9 +34,11 @@ import (
 var sqlTemplates embed.FS
 
 const (
-	defaultTimeout = 30 * time.Second
-	tileWidth      = 256
-	poisonOID      = "1.3.6.1.4.1.11129.2.4.3"
+	defaultTimeout       = 30 * time.Second
+	defaultTileWorkers   = 32
+	maxTileResponseBytes = 64 << 20
+	tileWidth            = 256
+	poisonOID            = "1.3.6.1.4.1.11129.2.4.3"
 )
 
 var parkedSuffixes = []string{
@@ -64,6 +67,10 @@ type Config struct {
 	RequestTimeout    time.Duration
 	MaxCertificates   int
 	MaxTiles          int
+	StartTile         uint64
+	EndTile           uint64
+	TreeSize          uint64
+	HasRange          bool
 	DisableDuckDB     bool
 	CoveredSuffixes   map[string]bool
 	UncoveredSuffixes map[string]bool
@@ -76,6 +83,17 @@ type Shard struct {
 	LogURL        string
 	Provider      string
 	LetsEncrypt   bool
+}
+
+// PlannedShard is a tile-range sub-shard planned for parallel matrix execution.
+type PlannedShard struct {
+	Name          string `json:"name"`
+	LogURL        string `json:"log_url"`
+	MonitoringURL string `json:"monitoring_url"`
+	Provider      string `json:"provider"`
+	StartTile     uint64 `json:"start_tile"`
+	EndTile       uint64 `json:"end_tile"`
+	TreeSize      uint64 `json:"tree_size"`
 }
 
 // Checkpoint is a parsed static CT checkpoint.
@@ -93,6 +111,92 @@ type TileEntry struct {
 	Timestamp      time.Time
 }
 
+// PlanShardRanges fetches a shard checkpoint, locates the lookback window's
+// starting tile, and splits the tile range into sub-shards of at most
+// tilesPerShard tiles each.
+func PlanShardRanges(ctx context.Context, cfg Config, shard Shard, tilesPerShard uint64) ([]PlannedShard, error) {
+	if ctx == nil {
+		return nil, fmt.Errorf("plan shard ranges: nil context")
+	}
+	if shard.MonitoringURL == "" {
+		return nil, fmt.Errorf("plan shard ranges: monitoring URL is empty")
+	}
+	client, err := explicitClient(cfg.HTTPClient, cfg.RequestTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("plan shard ranges: %w", err)
+	}
+	checkpoint, err := FetchCheckpoint(ctx, client, shard.MonitoringURL)
+	if err != nil {
+		return nil, fmt.Errorf("plan shard ranges checkpoint: %w", err)
+	}
+	if checkpoint.TreeSize == 0 {
+		return nil, nil
+	}
+	now := cfg.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	days := 200 * 24 * time.Hour
+	if isLetsEncryptShard(shard) {
+		days = 90 * 24 * time.Hour
+	}
+	lastTile := (checkpoint.TreeSize - 1) / tileWidth
+	firstTile, found, err := findFirstTile(ctx, client, shard.MonitoringURL, lastTile, lastTile, checkpoint.TreeSize, now.Add(-days))
+	if err != nil {
+		return nil, fmt.Errorf("plan shard ranges find first tile: %w", err)
+	}
+	if !found {
+		return nil, nil
+	}
+	endTile := lastTile
+	if cfg.MaxTiles > 0 {
+		maxEnd := firstTile + uint64(cfg.MaxTiles) - 1
+		if maxEnd < endTile {
+			endTile = maxEnd
+		}
+	}
+	return SplitTileRange(shard, checkpoint.TreeSize, firstTile, endTile, tilesPerShard), nil
+}
+
+// SplitTileRange divides [firstTile, endTile] into contiguous PlannedShards of
+// at most tilesPerShard tiles each.
+func SplitTileRange(shard Shard, treeSize, firstTile, endTile, tilesPerShard uint64) []PlannedShard {
+	if firstTile > endTile || treeSize == 0 {
+		return nil
+	}
+	total := endTile - firstTile + 1
+	if tilesPerShard == 0 || total <= tilesPerShard {
+		return []PlannedShard{{
+			Name:          shard.Name,
+			LogURL:        shard.LogURL,
+			MonitoringURL: shard.MonitoringURL,
+			Provider:      shard.Provider,
+			StartTile:     firstTile,
+			EndTile:       endTile,
+			TreeSize:      treeSize,
+		}}
+	}
+	parts := (total + tilesPerShard - 1) / tilesPerShard
+	result := make([]PlannedShard, 0, parts)
+	for i := uint64(0); i < parts; i++ {
+		start := firstTile + i*tilesPerShard
+		end := start + tilesPerShard - 1
+		if end > endTile {
+			end = endTile
+		}
+		result = append(result, PlannedShard{
+			Name:          fmt.Sprintf("%s_p%02d", shard.Name, i+1),
+			LogURL:        shard.LogURL,
+			MonitoringURL: shard.MonitoringURL,
+			Provider:      shard.Provider,
+			StartTile:     start,
+			EndTile:       end,
+			TreeSize:      treeSize,
+		})
+	}
+	return result
+}
+
 // ProcessShard fetches and prunes a shard, writing JSONL Zstandard output.
 func ProcessShard(ctx context.Context, cfg Config, shard Shard, outPath string) (retErr error) {
 	if ctx == nil {
@@ -108,12 +212,16 @@ func ProcessShard(ctx context.Context, cfg Config, shard Shard, outPath string) 
 	if err != nil {
 		return fmt.Errorf("process shard: %w", err)
 	}
-	checkpoint, err := FetchCheckpoint(ctx, client, shard.MonitoringURL)
-	if err != nil {
-		return fmt.Errorf("process shard checkpoint: %w", err)
-	}
-	if checkpoint.TreeSize == 0 {
-		return fmt.Errorf("process shard checkpoint: tree size is zero")
+	treeSize := cfg.TreeSize
+	if !cfg.HasRange || treeSize == 0 {
+		checkpoint, err := FetchCheckpoint(ctx, client, shard.MonitoringURL)
+		if err != nil {
+			return fmt.Errorf("process shard checkpoint: %w", err)
+		}
+		if checkpoint.TreeSize == 0 {
+			return fmt.Errorf("process shard checkpoint: tree size is zero")
+		}
+		treeSize = checkpoint.TreeSize
 	}
 	now := cfg.Now
 	if now.IsZero() {
@@ -123,7 +231,7 @@ func ProcessShard(ctx context.Context, cfg Config, shard Shard, outPath string) 
 	if isLetsEncryptShard(shard) {
 		days = 90 * 24 * time.Hour
 	}
-	candidatePath, err := streamCandidates(ctx, client, shard, checkpoint.TreeSize, now.Add(-days), cfg)
+	candidatePath, err := streamCandidates(ctx, client, shard, treeSize, now.Add(-days), cfg)
 	if err != nil {
 		return fmt.Errorf("process shard tiles: %w", err)
 	}
@@ -187,19 +295,32 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 			}
 		}
 	}()
-	writer := bufio.NewWriterSize(candidateFile, 256*1024)
-	var sequence uint64
-	writeEntry := func(entry TileEntry) error {
+	writer := bufio.NewWriterSize(candidateFile, 512*1024)
+	now := cfg.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	logURL := firstNonEmpty(shard.LogURL, shard.MonitoringURL)
+	var seq atomic.Uint64
+	var writeMu sync.Mutex
+
+	flushBuf := func(buf *bytes.Buffer) error {
+		if buf.Len() == 0 {
+			return nil
+		}
+		writeMu.Lock()
+		_, err := writer.Write(buf.Bytes())
+		writeMu.Unlock()
+		return err
+	}
+
+	processEntry := func(buf *bytes.Buffer, entry TileEntry) error {
 		if entry.Precertificate || len(entry.CertificateDER) == 0 {
 			return nil
 		}
 		cert, err := x509.ParseCertificate(entry.CertificateDER)
 		if err != nil {
 			return nil
-		}
-		now := cfg.Now
-		if now.IsZero() {
-			now = time.Now().UTC()
 		}
 		if !cert.NotAfter.After(now) || hasPoisonExtension(cert) {
 			return nil
@@ -212,22 +333,38 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 			if isCloudSuffix(hostname) || isCloudSuffix(apex) || isParkedDomain(hostname) || isParkedDomain(apex) {
 				continue
 			}
+			entrySeq := seq.Add(1) - 1
 			record := candidateRecord{
-				Seq: sequence, Hostname: hostname, EtldPlusOne: apex, Origin: "ct",
-				CtEvidence: &model.CtEvidence{LogURL: firstNonEmpty(shard.LogURL, shard.MonitoringURL), EntryIndex: sequence, NotBefore: cert.NotBefore, NotAfter: cert.NotAfter},
+				Seq:         entrySeq,
+				Hostname:    hostname,
+				EtldPlusOne: apex,
+				Origin:      "ct",
+				CtEvidence: &model.CtEvidence{
+					LogURL:     logURL,
+					EntryIndex: entrySeq,
+					NotBefore:  cert.NotBefore,
+					NotAfter:   cert.NotAfter,
+				},
 			}
-			sequence++
 			line, err := json.Marshal(record)
 			if err != nil {
 				return fmt.Errorf("marshal candidate %q: %w", hostname, err)
 			}
-			if _, err := writer.Write(append(line, '\n')); err != nil {
-				return fmt.Errorf("write candidate %q: %w", hostname, err)
-			}
+			buf.Write(line)
+			buf.WriteByte('\n')
 		}
 		return nil
 	}
-	if err := streamTiles(ctx, client, shard.MonitoringURL, treeSize, cutoff, cfg, writeEntry); err != nil {
+
+	if err := streamTiles(ctx, client, shard.MonitoringURL, treeSize, cutoff, cfg, func(body []byte) error {
+		var tileBuf bytes.Buffer
+		if err := parseTileReader(bytes.NewReader(body), func(entry TileEntry) error {
+			return processEntry(&tileBuf, entry)
+		}); err != nil {
+			return err
+		}
+		return flushBuf(&tileBuf)
+	}); err != nil {
 		if closeErr := candidateFile.Close(); closeErr != nil {
 			return "", errors.Join(err, fmt.Errorf("close candidate stream: %w", closeErr))
 		}
@@ -246,16 +383,30 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 	return path, nil
 }
 
-func streamTiles(ctx context.Context, client *http.Client, monitoringURL string, treeSize uint64, cutoff time.Time, cfg Config, callback func(TileEntry) error) error {
+func streamTiles(ctx context.Context, client *http.Client, monitoringURL string, treeSize uint64, cutoff time.Time, cfg Config, handleTile func([]byte) error) error {
 	lastTile := (treeSize - 1) / tileWidth
-	firstTile, found, err := findFirstTile(ctx, client, monitoringURL, lastTile, lastTile, treeSize, cutoff)
-	if err != nil {
-		return err
+	var firstTile, endTile uint64
+	if cfg.HasRange {
+		firstTile = cfg.StartTile
+		endTile = cfg.EndTile
+		if endTile > lastTile {
+			endTile = lastTile
+		}
+		if firstTile > endTile {
+			return nil
+		}
+	} else {
+		var found bool
+		var err error
+		firstTile, found, err = findFirstTile(ctx, client, monitoringURL, lastTile, lastTile, treeSize, cutoff)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		endTile = lastTile
 	}
-	if !found {
-		return nil
-	}
-	endTile := lastTile
 	if cfg.MaxTiles > 0 {
 		maxEnd := firstTile + uint64(cfg.MaxTiles) - 1
 		if maxEnd < endTile {
@@ -264,7 +415,7 @@ func streamTiles(ctx context.Context, client *http.Client, monitoringURL string,
 	}
 	workers := cfg.Concurrency
 	if workers <= 0 {
-		workers = 16
+		workers = defaultTileWorkers
 	}
 	total := endTile - firstTile + 1
 	if uint64(workers) > total {
@@ -274,7 +425,6 @@ func streamTiles(ctx context.Context, client *http.Client, monitoringURL string,
 	defer cancel()
 
 	jobs := make(chan uint64, workers*2)
-	var cbMu sync.Mutex
 	var errMu sync.Mutex
 	var firstErr error
 	recordErr := func(err error) {
@@ -288,11 +438,6 @@ func streamTiles(ctx context.Context, client *http.Client, monitoringURL string,
 		}
 		errMu.Unlock()
 	}
-	safeCallback := func(entry TileEntry) error {
-		cbMu.Lock()
-		defer cbMu.Unlock()
-		return callback(entry)
-	}
 
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
@@ -304,8 +449,13 @@ func streamTiles(ctx context.Context, client *http.Client, monitoringURL string,
 					return
 				}
 				partial := tile == lastTile && treeSize%tileWidth != 0
-				if err := fetchTileStream(runCtx, client, monitoringURL, tile, partial, treeSize, safeCallback); err != nil {
+				body, err := fetchTileBytes(runCtx, client, monitoringURL, tile, partial, treeSize)
+				if err != nil {
 					recordErr(err)
+					return
+				}
+				if err := handleTile(body); err != nil {
+					recordErr(fmt.Errorf("parse tile %d: %w", tile, err))
 					return
 				}
 			}
@@ -405,7 +555,7 @@ func intersectCandidates(ctx context.Context, cfg Config, candidatePath string) 
 	if duckdb == "" {
 		duckdb = "duckdb"
 	}
-	commandCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	commandCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
 	copySQL := "COPY (" + sql + ") TO '" + sqlQuote(joinedPath) + "' (FORMAT CSV, HEADER TRUE);"
 	cmd := newDuckDBCommand(commandCtx, duckdb, "-c", copySQL)
@@ -424,7 +574,7 @@ func intersectCandidates(ctx context.Context, cfg Config, candidatePath string) 
 }
 
 // FetchCheckpoint retrieves and validates a static CT checkpoint.
-func FetchCheckpoint(ctx context.Context, client *http.Client, monitoringURL string) (checkpoint Checkpoint, retErr error) {
+func FetchCheckpoint(ctx context.Context, client *http.Client, monitoringURL string) (Checkpoint, error) {
 	if ctx == nil {
 		return Checkpoint{}, fmt.Errorf("fetch checkpoint: nil context")
 	}
@@ -435,28 +585,11 @@ func FetchCheckpoint(ctx context.Context, client *http.Client, monitoringURL str
 	if err != nil {
 		return Checkpoint{}, fmt.Errorf("fetch checkpoint URL: %w", err)
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
-	defer cancel()
-	resp, err := doGETWithRetry(requestCtx, client, endpoint, false)
+	body, _, err := fetchBodyWithRetry(ctx, client, endpoint, "", false, 1<<20)
 	if err != nil {
 		return Checkpoint{}, fmt.Errorf("get checkpoint: %w", err)
 	}
-	if resp == nil || resp.Body == nil {
-		return Checkpoint{}, fmt.Errorf("get checkpoint: empty response")
-	}
-	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil && retErr == nil {
-			retErr = fmt.Errorf("close checkpoint response body: %w", closeErr)
-		}
-	}()
-	if resp.StatusCode != http.StatusOK {
-		return Checkpoint{}, fmt.Errorf("get checkpoint: unexpected HTTP status %s", resp.Status)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return Checkpoint{}, fmt.Errorf("read checkpoint: %w", err)
-	}
-	checkpoint, err = parseCheckpoint(body)
+	checkpoint, err := parseCheckpoint(body)
 	if err != nil {
 		return Checkpoint{}, fmt.Errorf("parse checkpoint: %w", err)
 	}
@@ -512,13 +645,13 @@ func isDecimal(value string) bool {
 }
 
 func fetchTile(ctx context.Context, client *http.Client, monitoringURL string, tile uint64, partial bool, treeSize uint64) ([]TileEntry, error) {
-	var entries []TileEntry
-	err := fetchTileStream(ctx, client, monitoringURL, tile, partial, treeSize, func(entry TileEntry) error {
-		entries = append(entries, entry)
-		return nil
-	})
+	body, err := fetchTileBytes(ctx, client, monitoringURL, tile, partial, treeSize)
 	if err != nil {
 		return nil, err
+	}
+	entries, err := parseTile(body)
+	if err != nil {
+		return nil, fmt.Errorf("parse tile %d: %w", tile, err)
 	}
 	return entries, nil
 }
@@ -526,96 +659,196 @@ func fetchTile(ctx context.Context, client *http.Client, monitoringURL string, t
 const staticCTUserAgent = "gpt-share-scout/1.0 (+https://github.com/lianyu19664/gpt-share-scout)"
 
 func retryDelay(resp *http.Response, attempt int) time.Duration {
-	if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
-		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-			if secs > 30 {
-				secs = 30
+	if resp != nil {
+		if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
+			if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+				if secs > 30 {
+					secs = 30
+				}
+				return time.Duration(secs) * time.Second
 			}
-			return time.Duration(secs) * time.Second
 		}
 	}
-	return time.Duration(1<<attempt) * time.Second
+	delay := time.Duration(1<<attempt) * time.Second
+	if delay > 30*time.Second {
+		delay = 30 * time.Second
+	}
+	return delay
 }
 
 func isRetryableStatus(code int) bool {
 	return code == http.StatusTooManyRequests ||
+		code == http.StatusRequestTimeout ||
+		code == http.StatusInternalServerError ||
 		code == http.StatusBadGateway ||
 		code == http.StatusServiceUnavailable ||
 		code == http.StatusGatewayTimeout
 }
 
-func doGETWithRetry(ctx context.Context, client *http.Client, endpoint string, noCache bool) (*http.Response, error) {
+func isRetryableErr(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"timeout",
+		"connection reset",
+		"broken pipe",
+		"eof",
+		"tls handshake",
+		"temporary",
+		"http2: client connection lost",
+		"stream error",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func sleepWithContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func fetchBodyWithRetry(ctx context.Context, client *http.Client, endpoint, fallbackEndpoint string, noCache bool, maxBytes int64) ([]byte, string, error) {
 	const maxAttempts = 5
+	currentEndpoint := endpoint
+	currentNoCache := noCache
+	fallbackUsed := false
+	var lastErr error
+
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		attemptCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, currentEndpoint, nil)
 		if err != nil {
-			return nil, fmt.Errorf("create request: %w", err)
+			cancel()
+			return nil, "", fmt.Errorf("create request: %w", err)
 		}
 		req.Header.Set("User-Agent", staticCTUserAgent)
-		if noCache {
+		if currentNoCache {
 			req.Header.Set("Cache-Control", "no-cache")
 			req.Header.Set("Pragma", "no-cache")
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, err
+			cancel()
+			lastErr = err
+			if !isRetryableErr(ctx, err) || attempt == maxAttempts-1 {
+				return nil, "", err
+			}
+			if sleepErr := sleepWithContext(ctx, retryDelay(nil, attempt)); sleepErr != nil {
+				return nil, "", sleepErr
+			}
+			continue
 		}
-		if !isRetryableStatus(resp.StatusCode) || attempt == maxAttempts-1 {
-			return resp, nil
+
+		// A partial tile (.p/<width>) may be promoted to a full tile while a
+		// long-running scan is in progress; C2SP logs may then return 404 for
+		// the superseded partial path. Fall back to the full tile path.
+		if resp.StatusCode == http.StatusNotFound && fallbackEndpoint != "" && !fallbackUsed {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			cancel()
+			currentEndpoint = fallbackEndpoint
+			currentNoCache = false
+			fallbackUsed = true
+			attempt--
+			continue
 		}
-		delay := retryDelay(resp, attempt)
-		if closeErr := resp.Body.Close(); closeErr != nil {
-			return nil, fmt.Errorf("close retryable response body: %w", closeErr)
+
+		if isRetryableStatus(resp.StatusCode) {
+			delay := retryDelay(resp, attempt)
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			cancel()
+			lastErr = fmt.Errorf("unexpected HTTP status %s", resp.Status)
+			if attempt == maxAttempts-1 {
+				return nil, "", lastErr
+			}
+			if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+				return nil, "", sleepErr
+			}
+			continue
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
+
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			cancel()
+			return nil, "", fmt.Errorf("unexpected HTTP status %s", resp.Status)
 		}
+
+		contentType := resp.Header.Get("Content-Type")
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+		closeErr := resp.Body.Close()
+		cancel()
+		if readErr != nil {
+			lastErr = readErr
+			if !isRetryableErr(ctx, readErr) || attempt == maxAttempts-1 {
+				return nil, "", readErr
+			}
+			if sleepErr := sleepWithContext(ctx, retryDelay(nil, attempt)); sleepErr != nil {
+				return nil, "", sleepErr
+			}
+			continue
+		}
+		if closeErr != nil {
+			return nil, "", fmt.Errorf("close response body: %w", closeErr)
+		}
+		return body, contentType, nil
 	}
-	return nil, fmt.Errorf("exhausted retries for %s", endpoint)
+	if lastErr != nil {
+		return nil, "", lastErr
+	}
+	return nil, "", fmt.Errorf("exhausted retries for %s", currentEndpoint)
 }
 
-func fetchTileStream(ctx context.Context, client *http.Client, monitoringURL string, tile uint64, partial bool, treeSize uint64, callback func(TileEntry) error) (retErr error) {
-	reqPath := staticTilePath(tile, false, tileWidth)
+func fetchTileBytes(ctx context.Context, client *http.Client, monitoringURL string, tile uint64, partial bool, treeSize uint64) ([]byte, error) {
+	fullPath := staticTilePath(tile, false, tileWidth)
+	reqPath := fullPath
+	var fallbackEndpoint string
 	if partial {
 		width := treeSize % tileWidth
 		if width == 0 {
 			width = tileWidth
 		}
 		reqPath = staticTilePath(tile, true, width)
+		var err error
+		fallbackEndpoint, err = joinURL(monitoringURL, fullPath)
+		if err != nil {
+			return nil, fmt.Errorf("tile %d fallback URL: %w", tile, err)
+		}
 	}
 	endpoint, err := joinURL(monitoringURL, reqPath)
 	if err != nil {
-		return fmt.Errorf("tile %d URL: %w", tile, err)
+		return nil, fmt.Errorf("tile %d URL: %w", tile, err)
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
-	defer cancel()
-	resp, err := doGETWithRetry(requestCtx, client, endpoint, partial)
+	body, contentType, err := fetchBodyWithRetry(ctx, client, endpoint, fallbackEndpoint, partial, maxTileResponseBytes)
 	if err != nil {
-		return fmt.Errorf("get tile %d: %w", tile, err)
+		return nil, fmt.Errorf("get tile %d: %w", tile, err)
 	}
-	if resp == nil || resp.Body == nil {
-		return fmt.Errorf("get tile %d: empty response", tile)
+	if !strings.HasPrefix(strings.ToLower(contentType), "application/octet-stream") {
+		return nil, fmt.Errorf("tile %d: invalid Content-Type %q", tile, contentType)
 	}
-	defer func() {
-		if closeErr := resp.Body.Close(); closeErr != nil && retErr == nil {
-			retErr = fmt.Errorf("close tile %d response body: %w", tile, closeErr)
-		}
-	}()
-	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("tile %d: unexpected HTTP status %s", tile, resp.Status)
-	}
-	if !strings.HasPrefix(contentType, "application/octet-stream") {
-		return fmt.Errorf("tile %d: invalid Content-Type %q", tile, resp.Header.Get("Content-Type"))
-	}
-	if err := parseTileReader(resp.Body, callback); err != nil {
-		return fmt.Errorf("parse tile %d: %w", tile, err)
-	}
-	return nil
+	return body, nil
 }
 
 func staticTilePath(index uint64, partial bool, width uint64) string {
@@ -974,12 +1207,17 @@ func explicitClient(client *http.Client, timeout time.Duration) (*http.Client, e
 	}
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: timeout}).DialContext,
+		DialContext:           (&net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
+		MaxConnsPerHost:       64,
+		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   timeout,
 		ResponseHeaderTimeout: timeout,
-		ExpectContinueTimeout: timeout,
+		ExpectContinueTimeout: 2 * time.Second,
 	}
-	return &http.Client{Transport: transport, Timeout: timeout}, nil
+	return &http.Client{Transport: transport, Timeout: 2 * timeout}, nil
 }
 
 func joinURL(base, suffix string) (string, error) {

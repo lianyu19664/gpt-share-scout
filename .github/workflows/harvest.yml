@@ -19,9 +19,19 @@ on:
         default: '0'
         type: string
       max_tiles:
-        description: 'Maximum CT data tiles per shard (0 = unlimited)'
+        description: 'Maximum CT data tiles per log (0 = unlimited)'
         required: false
         default: '0'
+        type: string
+      tiles_per_shard:
+        description: 'Maximum CT tiles per matrix sub-shard (0 = disable splitting)'
+        required: false
+        default: '250000'
+        type: string
+      tile_concurrency:
+        description: 'Concurrent CT tile workers per sub-shard'
+        required: false
+        default: '32'
         type: string
 
 permissions:
@@ -84,9 +94,14 @@ jobs:
           CZDS_TOKEN: ${{ secrets.CZDS_TOKEN }}
           CZDS_USERNAME: ${{ secrets.CZDS_USERNAME }}
           CZDS_PASSWORD: ${{ secrets.CZDS_PASSWORD }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
+          if [[ -z "${ARTIFACT_KEY:-}" ]]; then
+            echo "ARTIFACT_KEY secret is required to encrypt staged CZDS zone assets on public repositories" >&2
+            exit 1
+          fi
           if [[ -n "${CZDS_TOKEN:-}" ]]; then printf '%s' "$CZDS_TOKEN" > ./czds.token; chmod 600 ./czds.token; fi
           ./harvester prepare-zones \
             --run-id "${{ github.run_id }}" \
@@ -94,16 +109,20 @@ jobs:
             --github-output "$GITHUB_OUTPUT" \
             --czds-token-file ./czds.token \
             --max-zones "${{ inputs.max_zones || '0' }}" \
-            --max-lines-per-zone "${{ inputs.max_lines_per_zone || '0' }}"
-          gh release view "$BATCH_TAG" >/dev/null 2>&1 || gh release create "$BATCH_TAG" --prerelease --title "$BATCH_TAG" --notes "Harvest staging assets for run ${{ github.run_id }}"
-          gh release upload "$BATCH_TAG" zones.parquet --clobber
+            --max-lines-per-zone "${{ inputs.max_lines_per_zone || '0' }}" \
+            --tiles-per-shard "${{ inputs.tiles_per_shard || '250000' }}" \
+            --max-tiles "${{ inputs.max_tiles || '0' }}"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in zones.parquet -out zones.parquet.enc
+          rm -f zones.parquet
+          gh release view "$BATCH_TAG" >/dev/null 2>&1 || gh release create "$BATCH_TAG" --prerelease --title "$BATCH_TAG" --notes "Encrypted harvest staging assets for run ${{ github.run_id }}"
+          gh release upload "$BATCH_TAG" zones.parquet.enc --clobber
 
   scan:
     needs: prepare
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 6
+      max-parallel: 20
       matrix:
         shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
     steps:
@@ -129,16 +148,20 @@ jobs:
           export PATH="$PWD/.local/bin:$PATH"
           gh release download "${{ needs.prepare.outputs.release_tag }}" --pattern "harvester-linux-amd64" -O harvester
           chmod +x harvester
-      - name: Download staged zones
+      - name: Download and decrypt staged zones
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
-          gh release download "$BATCH_TAG" --pattern zones.parquet --dir .
-      - name: Scan CT shard and stage release asset
+          gh release download "$BATCH_TAG" --pattern zones.parquet.enc --dir .
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in zones.parquet.enc -out zones.parquet
+          rm -f zones.parquet.enc
+      - name: Scan CT sub-shard and stage encrypted asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
@@ -149,17 +172,23 @@ jobs:
             --log-url "${{ matrix.shard.monitoring_url }}" \
             --zones-parquet zones.parquet \
             --max-tiles "${{ inputs.max_tiles || '0' }}" \
+            --tile-concurrency "${{ inputs.tile_concurrency || '32' }}" \
+            --start-tile "${{ matrix.shard.start_tile || '0' }}" \
+            --end-tile "${{ matrix.shard.end_tile || '0' }}" \
+            --tree-size "${{ matrix.shard.tree_size || '0' }}" \
             --out "$out"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$out" -out "${out}.enc"
+          rm -f "$out"
           uploaded=0
-          for attempt in 1 2 3; do
-            if gh release upload "$BATCH_TAG" "$out" --clobber; then uploaded=1; break; fi
-            sleep $((attempt * 3 + RANDOM % 4))
+          for attempt in 1 2 3 4 5; do
+            if gh release upload "$BATCH_TAG" "${out}.enc" --clobber; then uploaded=1; break; fi
+            sleep $((attempt * 4 + RANDOM % 6))
           done
           test "$uploaded" -eq 1
 
   finalize:
     needs: [prepare, scan]
-    if: always() && needs.prepare.result == 'success' && (needs.scan.result == 'success' || needs.scan.result == 'failure')
+    if: always() && needs.prepare.result == 'success' && (needs.scan.result == 'success' || needs.scan.result == 'failure' || needs.scan.result == 'cancelled')
     runs-on: ubuntu-latest
     steps:
       - name: Free runner disk space
@@ -184,32 +213,42 @@ jobs:
           export PATH="$PWD/.local/bin:$PATH"
           gh release download "${{ needs.prepare.outputs.release_tag }}" --pattern "harvester-linux-amd64" -O harvester
           chmod +x harvester
-      - name: Download staged shard assets
+      - name: Download and decrypt staged shard assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
           mkdir -p release-assets
-          if gh release view "$BATCH_TAG" --json assets --jq '.assets[].name' | grep -q '^shard_.*[.]jsonl[.]zst$'; then
-            gh release download "$BATCH_TAG" --pattern 'shard_*.jsonl.zst' --dir release-assets
+          if gh release view "$BATCH_TAG" --json assets --jq '.assets[].name' | grep -q '^shard_.*[.]jsonl[.]zst[.]enc$'; then
+            gh release download "$BATCH_TAG" --pattern 'shard_*.jsonl.zst.enc' --dir release-assets
           else
-            echo "No shard_*.jsonl.zst assets found to finalize" >&2
+            echo "No shard_*.jsonl.zst.enc assets found to finalize" >&2
             exit 1
           fi
-      - name: Finalize DNS harvest and publish result
+          for enc in release-assets/shard_*.jsonl.zst.enc; do
+            [[ -e "$enc" ]] || continue
+            plain="${enc%.enc}"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$enc" -out "$plain"
+          done
+      - name: Finalize DNS harvest and publish encrypted result
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
+          out="harvest_${{ github.run_id }}.jsonl.zst"
           ./harvester finalize \
             --run-id "${{ github.run_id }}" \
             --shards-dir release-assets \
-            --out "harvest_${{ github.run_id }}.jsonl.zst"
-          gh release upload "$BATCH_TAG" "harvest_${{ github.run_id }}.jsonl.zst" --clobber
-          gh release delete-asset "$BATCH_TAG" zones.parquet --yes || true
-          for asset in release-assets/shard_*.jsonl.zst; do
+            --out "$out"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$out" -out "${out}.enc"
+          rm -f "$out"
+          gh release upload "$BATCH_TAG" "${out}.enc" --clobber
+          gh release delete-asset "$BATCH_TAG" zones.parquet.enc --yes || true
+          for asset in release-assets/shard_*.jsonl.zst.enc; do
             [[ -e "$asset" ]] || continue
             gh release delete-asset "$BATCH_TAG" "$(basename "$asset")" --yes || true
           done

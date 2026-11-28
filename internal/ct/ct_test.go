@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -46,6 +47,94 @@ func TestFetchCheckpointAndTileContentType(t *testing.T) {
 	}
 	if len(entries) != 1 || string(entries[0].CertificateDER) != "not-a-certificate" {
 		t.Fatalf("unexpected tile entries: %#v", entries)
+	}
+}
+
+func TestFetchTilePartialFallbackToFullOn404(t *testing.T) {
+	t.Parallel()
+	var partialHits, fullHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tile/data/000.p/3":
+			partialHits.Add(1)
+			http.NotFound(w, r)
+		case "/tile/data/000":
+			fullHits.Add(1)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			if _, err := w.Write(tileLeaf(1_700_000_000_000, []byte("promoted-full-tile"))); err != nil {
+				t.Fatalf("write full tile: %v", err)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	entries, err := fetchTile(context.Background(), server.Client(), server.URL, 0, true, 3)
+	if err != nil {
+		t.Fatalf("fetch tile with partial fallback failed: %v", err)
+	}
+	if partialHits.Load() != 1 || fullHits.Load() != 1 {
+		t.Fatalf("hits partial=%d full=%d, want 1 and 1", partialHits.Load(), fullHits.Load())
+	}
+	if len(entries) != 1 || string(entries[0].CertificateDER) != "promoted-full-tile" {
+		t.Fatalf("unexpected entries: %#v", entries)
+	}
+}
+
+func TestFetchTileRetriesTransientEOF(t *testing.T) {
+	t.Parallel()
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n == 1 {
+			hj, ok := w.(http.Hijacker)
+			if ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if _, err := w.Write(tileLeaf(1_700_000_000_000, []byte("recovered-after-eof"))); err != nil {
+			t.Fatalf("write tile: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	entries, err := fetchTile(context.Background(), server.Client(), server.URL, 0, false, 256)
+	if err != nil {
+		t.Fatalf("expected retry recovery after EOF, got: %v", err)
+	}
+	if attempts.Load() < 2 {
+		t.Fatalf("expected at least 2 attempts, got %d", attempts.Load())
+	}
+	if len(entries) != 1 || string(entries[0].CertificateDER) != "recovered-after-eof" {
+		t.Fatalf("unexpected entries: %#v", entries)
+	}
+}
+
+func TestSplitTileRange(t *testing.T) {
+	t.Parallel()
+	shard := Shard{Name: "geomys_tuscolo2026h2", MonitoringURL: "https://example.test", Provider: "geomys"}
+	parts := SplitTileRange(shard, 1000*tileWidth, 10, 609, 250)
+	if len(parts) != 3 {
+		t.Fatalf("len(parts) = %d, want 3", len(parts))
+	}
+	if parts[0].Name != "geomys_tuscolo2026h2_p01" || parts[0].StartTile != 10 || parts[0].EndTile != 259 {
+		t.Fatalf("unexpected part 0: %+v", parts[0])
+	}
+	if parts[1].Name != "geomys_tuscolo2026h2_p02" || parts[1].StartTile != 260 || parts[1].EndTile != 509 {
+		t.Fatalf("unexpected part 1: %+v", parts[1])
+	}
+	if parts[2].Name != "geomys_tuscolo2026h2_p03" || parts[2].StartTile != 510 || parts[2].EndTile != 609 {
+		t.Fatalf("unexpected part 2: %+v", parts[2])
+	}
+	single := SplitTileRange(shard, 100*tileWidth, 0, 99, 250)
+	if len(single) != 1 || single[0].Name != "geomys_tuscolo2026h2" {
+		t.Fatalf("expected single unsplit shard, got %+v", single)
 	}
 }
 
