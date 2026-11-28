@@ -28,6 +28,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 	"gpt-share-scout/internal/model"
+	"gpt-share-scout/internal/zonefilter"
 )
 
 //go:embed sql/join.sql sql/intersect_zones.sql
@@ -63,6 +64,7 @@ type Config struct {
 	HTTPClient        *http.Client
 	DuckDBPath        string
 	ZonesParquet      string
+	ZonesFilter       string
 	Now               time.Time
 	Concurrency       int
 	RequestTimeout    time.Duration
@@ -324,7 +326,14 @@ func ProcessShard(ctx context.Context, cfg Config, shard Shard, outPath string) 
 	if isLetsEncryptShard(shard) {
 		days = 90 * 24 * time.Hour
 	}
-	candidatePath, err := streamCandidates(ctx, client, shard, treeSize, now.Add(-days), cfg)
+	var zoneFilter *zonefilter.Filter
+	if strings.TrimSpace(cfg.ZonesFilter) != "" {
+		zoneFilter, err = zonefilter.Load(cfg.ZonesFilter)
+		if err != nil {
+			return fmt.Errorf("process shard load zones filter: %w", err)
+		}
+	}
+	candidatePath, err := streamCandidates(ctx, client, shard, treeSize, now.Add(-days), cfg, zoneFilter)
 	if err != nil {
 		return fmt.Errorf("process shard tiles: %w", err)
 	}
@@ -336,6 +345,18 @@ func ProcessShard(ctx context.Context, cfg Config, shard Shard, outPath string) 
 			retErr = errors.Join(retErr, fmt.Errorf("remove candidate stream: %w", removeErr))
 		}
 	}()
+	if zoneFilter != nil {
+		if strings.HasSuffix(strings.ToLower(outPath), ".parquet") && !cfg.DisableDuckDB {
+			if err := writeCandidatesStreamToParquet(ctx, cfg, candidatePath, outPath); err != nil {
+				return fmt.Errorf("process shard write filtered parquet %q: %w", outPath, err)
+			}
+			return nil
+		}
+		if err := writeCandidatesJSONL(ctx, outPath, candidatePath); err != nil {
+			return fmt.Errorf("process shard write %q: %w", outPath, err)
+		}
+		return nil
+	}
 	if cfg.ZonesParquet == "" || cfg.DisableDuckDB {
 		if err := writeCandidatesJSONL(ctx, outPath, candidatePath); err != nil {
 			return fmt.Errorf("process shard write %q: %w", outPath, err)
@@ -380,7 +401,7 @@ type candidateRecord struct {
 	CtEvidence  *model.CtEvidence `json:"ct_evidence,omitempty"`
 }
 
-func streamCandidates(ctx context.Context, client *http.Client, shard Shard, treeSize uint64, cutoff time.Time, cfg Config) (resultPath string, retErr error) {
+func streamCandidates(ctx context.Context, client *http.Client, shard Shard, treeSize uint64, cutoff time.Time, cfg Config, filter *zonefilter.Filter) (resultPath string, retErr error) {
 	candidateFile, err := os.CreateTemp(os.TempDir(), "gpt-share-scout-candidates-*.jsonl")
 	if err != nil {
 		return "", fmt.Errorf("create candidate stream: %w", err)
@@ -404,6 +425,17 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 	var writeMu sync.Mutex
 	var seenMu sync.Mutex
 	seenHosts := make(map[string]struct{}, 65536)
+	var uncoveredMu sync.Mutex
+	uncoveredCounts := make(map[string]int, 4096)
+	allowUncoveredApex := func(apex string) bool {
+		uncoveredMu.Lock()
+		defer uncoveredMu.Unlock()
+		if uncoveredCounts[apex] >= 20 {
+			return false
+		}
+		uncoveredCounts[apex]++
+		return true
+	}
 	markSeen := func(hostname string) bool {
 		seenMu.Lock()
 		if _, ok := seenHosts[hostname]; ok {
@@ -445,6 +477,16 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 			}
 			if isCloudSuffix(hostname) || isCloudSuffix(apex) || isParkedDomain(hostname) || isParkedDomain(apex) {
 				continue
+			}
+			if filter != nil {
+				tld := extractTLD(apex)
+				if filter.IsCoveredTLD(tld) {
+					if !filter.ContainsApex(apex) {
+						continue
+					}
+				} else if !allowUncoveredApex(apex) {
+					continue
+				}
 			}
 			if markSeen(hostname) {
 				continue
@@ -630,6 +672,45 @@ func tileHasTimestamp(entries []TileEntry, cutoff time.Time) bool {
 		}
 	}
 	return false
+}
+
+func extractTLD(apex string) string {
+	idx := strings.LastIndexByte(apex, '.')
+	if idx < 0 || idx+1 >= len(apex) {
+		return apex
+	}
+	return apex[idx+1:]
+}
+
+func writeCandidatesStreamToParquet(ctx context.Context, cfg Config, candidatePath, outPath string) error {
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create parquet output directory: %w", err)
+	}
+	duckdb := cfg.DuckDBPath
+	if duckdb == "" {
+		duckdb = "duckdb"
+	}
+	info, err := os.Stat(candidatePath)
+	if err != nil {
+		return fmt.Errorf("stat candidate stream: %w", err)
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	var copySQL string
+	if info.Size() == 0 {
+		copySQL = "COPY (SELECT ''::VARCHAR AS hostname, ''::VARCHAR AS origin, ''::VARCHAR AS log_url, 0::UBIGINT AS entry_index, TIMESTAMP '1970-01-01 00:00:00' AS not_before, TIMESTAMP '1970-01-01 00:00:00' AS not_after WHERE FALSE) TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD);"
+	} else {
+		copySQL = "SET preserve_insertion_order=false; SET threads=2; SET memory_limit='8GB'; COPY (SELECT hostname, first(origin) AS origin, first(ct_evidence).log_url AS log_url, first(ct_evidence).entry_index AS entry_index, first(ct_evidence).not_before AS not_before, first(ct_evidence).not_after AS not_after FROM read_json_auto('" + sqlQuote(candidatePath) + "', format='newline_delimited', union_by_name=true) GROUP BY hostname) TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD);"
+	}
+	cmd := newDuckDBCommand(commandCtx, duckdb, "-c", copySQL)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if len(output) > 0 {
+			return fmt.Errorf("convert filtered candidates to parquet with duckdb: %w: %s", err, strings.TrimSpace(string(output)))
+		}
+		return fmt.Errorf("convert filtered candidates to parquet with duckdb: %w", err)
+	}
+	return nil
 }
 
 func intersectCandidatesToParquet(ctx context.Context, cfg Config, candidatePath, outPath string) error {

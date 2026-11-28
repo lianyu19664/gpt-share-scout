@@ -39,7 +39,7 @@ on:
         default: '32'
         type: string
       dedup_buckets:
-        description: 'Hash buckets for DuckDB deduplication in finalize'
+        description: 'Total hash buckets for DuckDB deduplication across parallel finalize jobs'
         required: false
         default: '16'
         type: string
@@ -111,7 +111,7 @@ jobs:
           export PATH="$PWD/.local/bin:$PATH"
           gh release download "${{ steps.resolve.outputs.tag }}" --pattern "harvester-linux-amd64" -O harvester
           chmod +x harvester
-      - name: Prepare zones and CT matrix
+      - name: Prepare zones filter and CT matrix
         id: prepare
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -156,6 +156,7 @@ jobs:
           ./harvester prepare-zones \
             --run-id "${{ github.run_id }}" \
             --out-parquet zones.parquet \
+            --out-filter zones.bff \
             --github-output "$GITHUB_OUTPUT" \
             --czds-token-file ./czds.token \
             --max-zones "${{ inputs.max_zones || '0' }}" \
@@ -166,13 +167,13 @@ jobs:
           shards_line="$(grep '^shards=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)"
           if [[ "$shards_line" == "[]" || -z "$shards_line" ]]; then
             echo "No new CT tiles since last watermark; skipping staging upload."
-            rm -f zones.parquet state.json next_state.json
+            rm -f zones.parquet zones.bff state.json next_state.json
             exit 0
           fi
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in zones.parquet -out zones.parquet.enc
-          rm -f zones.parquet
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in zones.bff -out zones.bff.enc
+          rm -f zones.parquet zones.bff
           gh release view "$BATCH_TAG" >/dev/null 2>&1 || gh release create "$BATCH_TAG" --prerelease --title "$BATCH_TAG" --notes "Encrypted harvest staging assets for run ${{ github.run_id }}"
-          gh release upload "$BATCH_TAG" zones.parquet.enc --clobber
+          gh release upload "$BATCH_TAG" zones.bff.enc --clobber
           if [[ -f next_state.json ]]; then
             openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in next_state.json -out next_state.json.enc
             rm -f next_state.json state.json
@@ -211,17 +212,22 @@ jobs:
           export PATH="$PWD/.local/bin:$PATH"
           gh release download "${{ needs.prepare.outputs.release_tag }}" --pattern "harvester-linux-amd64" -O harvester
           chmod +x harvester
-      - name: Download and decrypt staged zones
+      - name: Download and decrypt staged zones filter
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
-          gh release download "$BATCH_TAG" --pattern zones.parquet.enc --dir .
-          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in zones.parquet.enc -out zones.parquet
-          rm -f zones.parquet.enc
-      - name: Scan CT sub-shard and stage encrypted Parquet asset
+          if gh release download "$BATCH_TAG" --pattern zones.bff.enc --dir . 2>/dev/null; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in zones.bff.enc -out zones.bff
+            rm -f zones.bff.enc
+          else
+            gh release download "$BATCH_TAG" --pattern zones.parquet.enc --dir .
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in zones.parquet.enc -out zones.parquet
+            rm -f zones.parquet.enc
+          fi
+      - name: Scan CT sub-shard with in-memory filter and stage Parquet asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
@@ -229,11 +235,17 @@ jobs:
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
           out="shard_${{ matrix.shard.name }}.parquet"
+          zone_args=()
+          if [[ -f zones.bff ]]; then
+            zone_args=(--zones-filter zones.bff)
+          else
+            zone_args=(--zones-parquet zones.parquet)
+          fi
           ./harvester scan-shard \
             --run-id "${{ github.run_id }}" \
             --shard-name "${{ matrix.shard.name }}" \
             --log-url "${{ matrix.shard.monitoring_url }}" \
-            --zones-parquet zones.parquet \
+            "${zone_args[@]}" \
             --max-tiles "${{ inputs.max_tiles || '0' }}" \
             --tile-concurrency "${{ inputs.tile_concurrency || '32' }}" \
             --start-tile "${{ matrix.shard.start_tile || '0' }}" \
@@ -249,10 +261,15 @@ jobs:
           done
           test "$uploaded" -eq 1
 
-  finalize:
+  finalize_bucket:
     needs: [prepare, scan]
     if: always() && needs.prepare.result == 'success' && (needs.prepare.outputs.shards != '[]' || inputs.resume_batch_tag != '') && (needs.scan.result == 'success' || needs.scan.result == 'failure' || needs.scan.result == 'cancelled' || needs.scan.result == 'skipped')
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        part: [0, 1, 2, 3]
     steps:
       - name: Free runner disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
@@ -289,29 +306,73 @@ jobs:
             echo "No staged shard assets found to finalize" >&2
             exit 1
           fi
-          echo "Downloading and decrypting ${#enc_assets[@]} shard assets sequentially..."
           for asset in "${enc_assets[@]}"; do
             gh release download "$BATCH_TAG" --pattern "$asset" --dir release-assets
             plain="release-assets/${asset%.enc}"
             openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "release-assets/$asset" -out "$plain"
             rm -f "release-assets/$asset"
           done
-          df -h .
-      - name: Finalize DNS harvest, commit watermark, and publish encrypted result
+      - name: Deduplicate and DNS-probe assigned hash buckets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          PART: ${{ matrix.part }}
+          TOTAL_BUCKETS: ${{ inputs.dedup_buckets || '16' }}
+        run: |
+          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
+          export PATH="$PWD/.local/bin:$PATH"
+          total="$TOTAL_BUCKETS"
+          if [[ "$total" -lt 4 ]]; then total=4; fi
+          per=$(( (total + 3) / 4 ))
+          start=$(( PART * per ))
+          end=$(( start + per - 1 ))
+          if [[ "$end" -ge "$total" ]]; then end=$(( total - 1 )); fi
+          out="live_part_${PART}.jsonl.zst"
+          if [[ "$start" -gt "$end" ]]; then
+            ./harvester finalize --shards-dir /tmp/empty-nonexistent-dir --out "$out"
+          else
+            echo "Part ${PART}: probing buckets ${start}..${end} of ${total}"
+            ./harvester finalize \
+              --shards-dir release-assets \
+              --dedup-buckets "$total" \
+              --bucket-start "$start" \
+              --bucket-end "$end" \
+              --out "$out"
+          fi
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$out" -out "${out}.enc"
+          rm -f "$out"
+          uploaded=0
+          for attempt in 1 2 3 4 5; do
+            if gh release upload "$BATCH_TAG" "${out}.enc" --clobber; then uploaded=1; break; fi
+            sleep $((attempt * 4 + RANDOM % 6))
+          done
+          test "$uploaded" -eq 1
+
+  merge:
+    needs: [prepare, scan, finalize_bucket]
+    if: always() && needs.finalize_bucket.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge Zstd frames, commit watermark, and clean staged assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
           SCAN_RESULT: ${{ needs.scan.result }}
         run: |
-          if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
-          export PATH="$PWD/.local/bin:$PATH"
+          mkdir -p merged-parts
+          for part in 0 1 2 3; do
+            gh release download "$BATCH_TAG" --pattern "live_part_${part}.jsonl.zst.enc" --dir merged-parts
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY \
+              -in "merged-parts/live_part_${part}.jsonl.zst.enc" \
+              -out "merged-parts/live_part_${part}.jsonl.zst"
+            rm -f "merged-parts/live_part_${part}.jsonl.zst.enc"
+          done
           batch_id="${BATCH_TAG#batch-}"
           out="harvest_${batch_id}.jsonl.zst"
-          ./harvester finalize \
-            --run-id "$batch_id" \
-            --shards-dir release-assets \
-            --dedup-buckets "${{ inputs.dedup_buckets || '16' }}" \
-            --out "$out"
+          cat merged-parts/live_part_0.jsonl.zst \
+              merged-parts/live_part_1.jsonl.zst \
+              merged-parts/live_part_2.jsonl.zst \
+              merged-parts/live_part_3.jsonl.zst > "$out"
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$out" -out "${out}.enc"
           rm -f "$out"
           gh release upload "$BATCH_TAG" "${out}.enc" --clobber
@@ -322,10 +383,11 @@ jobs:
             rm -f state.json.enc
             echo "Atomically promoted watermark to ${STATE_TAG}"
           fi
+          gh release delete-asset "$BATCH_TAG" zones.bff.enc --yes || true
           gh release delete-asset "$BATCH_TAG" zones.parquet.enc --yes || true
           gh release delete-asset "$BATCH_TAG" next_state.json.enc --yes || true
-          mapfile -t enc_assets < <(gh release view "$BATCH_TAG" --json assets --jq '.assets[].name | select(startswith("shard_") and (endswith(".parquet.enc") or endswith(".jsonl.zst.enc")))')
-          for asset in "${enc_assets[@]}"; do
+          mapfile -t staged_assets < <(gh release view "$BATCH_TAG" --json assets --jq '.assets[].name | select((startswith("shard_") or startswith("live_part_")) and endswith(".enc"))')
+          for asset in "${staged_assets[@]}"; do
             gh release delete-asset "$BATCH_TAG" "$asset" --yes || true
           done
           gh release edit "$BATCH_TAG" --prerelease=false

@@ -24,6 +24,7 @@ import (
 
 	"github.com/miekg/dns"
 	"golang.org/x/net/publicsuffix"
+	"gpt-share-scout/internal/zonefilter"
 )
 
 // Config controls a bounded or production zone preparation run.
@@ -44,6 +45,7 @@ type Config struct {
 	MaxZones        int
 	MaxLinesPerZone int
 	OutParquet      string
+	OutFilter       string
 	DuckDBPath      string
 	HTTPClient      *http.Client
 	BearerToken     string
@@ -241,6 +243,11 @@ func Prepare(ctx context.Context, cfg Config) (result Result, retErr error) {
 		return Result{}, fmt.Errorf("write zones parquet: %w", err)
 	}
 	result = Result{CoveredTLDs: collector.coveredTLDs()}
+	if strings.TrimSpace(cfg.OutFilter) != "" {
+		if err := exportZoneFilter(ctx, cfg.DuckDBPath, cfg.OutParquet, cfg.OutFilter, result.CoveredTLDs); err != nil {
+			return Result{}, fmt.Errorf("write zones filter: %w", err)
+		}
+	}
 	if collector.collectApexes {
 		result.Apexes, err = readParquetApexes(ctx, cfg.DuckDBPath, cfg.OutParquet)
 		if err != nil {
@@ -783,4 +790,48 @@ func newDuckDBCommand(ctx context.Context, path string, args ...string) *exec.Cm
 
 func quoteSQL(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+func exportZoneFilter(ctx context.Context, duckdbPath, parquetPath, outFilter string, coveredTLDs []string) error {
+	if duckdbPath == "" {
+		duckdbPath = "duckdb"
+	}
+	query := "SET preserve_insertion_order=false; SELECT DISTINCT lower(trim(apex)) FROM read_parquet(" + quoteSQL(parquetPath) + ") WHERE apex IS NOT NULL AND apex <> '';"
+	cmd := newDuckDBCommand(ctx, duckdbPath, "-csv", "-noheader", "-c", query)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("open duckdb stdout pipe: %w", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start duckdb filter stream: %w", err)
+	}
+	hashes := make([]uint64, 0, 65536)
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 256*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		line = strings.Trim(line, `"`)
+		if line == "" {
+			continue
+		}
+		hashes = append(hashes, zonefilter.HashApex(line))
+	}
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+	if scanErr != nil {
+		return fmt.Errorf("read apex hashes from duckdb: %w", scanErr)
+	}
+	if waitErr != nil {
+		if text := strings.TrimSpace(stderr.String()); text != "" {
+			return fmt.Errorf("duckdb filter query failed: %w: %s", waitErr, text)
+		}
+		return fmt.Errorf("duckdb filter query failed: %w", waitErr)
+	}
+	filter, err := zonefilter.Build(hashes, coveredTLDs)
+	if err != nil {
+		return err
+	}
+	return filter.Save(outFilter)
 }

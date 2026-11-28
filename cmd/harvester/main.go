@@ -62,6 +62,7 @@ func runPrepareZones(ctx context.Context, args []string) error {
 	flags.SetOutput(os.Stderr)
 	runID := flags.String("run-id", "", "harvest run identifier")
 	outParquet := flags.String("out-parquet", "zones.parquet", "output zones parquet path")
+	outFilter := flags.String("out-filter", "", "optional output path for Binary Fuse16 zone filter (.bff)")
 	githubOutput := flags.String("github-output", "", "GitHub Actions output file")
 	czdsTokenFile := flags.String("czds-token-file", "", "CZDS token file")
 	czdsBaseURL := flags.String("czds-base-url", "https://czds-api.icann.org", "CZDS API base URL")
@@ -104,6 +105,7 @@ func runPrepareZones(ctx context.Context, args []string) error {
 		MaxZones:        *maxZones,
 		MaxLinesPerZone: *maxLines,
 		OutParquet:      *outParquet,
+		OutFilter:       *outFilter,
 		LogListURL:      *logListURL,
 	})
 	if err != nil {
@@ -229,6 +231,7 @@ func runScanShard(ctx context.Context, args []string) error {
 	shardName := flags.String("shard-name", "shard", "CT shard name")
 	logURL := flags.String("log-url", "", "CT monitoring URL")
 	zonesParquet := flags.String("zones-parquet", "zones.parquet", "zones parquet path")
+	zonesFilter := flags.String("zones-filter", "", "optional Binary Fuse16 zone filter (.bff) for in-memory pruning")
 	maxTiles := flags.Int("max-tiles", 0, "maximum CT data tiles to fetch, or zero for unlimited")
 	tileConcurrency := flags.Int("tile-concurrency", 32, "concurrent CT tile workers per shard")
 	startTile := flags.Uint64("start-tile", 0, "inclusive start CT tile index for sub-shard range")
@@ -256,6 +259,7 @@ func runScanShard(ctx context.Context, args []string) error {
 	}
 	if err := ct.ProcessShard(ctx, ct.Config{
 		ZonesParquet: *zonesParquet,
+		ZonesFilter:  *zonesFilter,
 		MaxTiles:     *maxTiles,
 		Concurrency:  *tileConcurrency,
 		StartTile:    *startTile,
@@ -287,6 +291,8 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 	dnsServers := flags.String("dns-servers", "", "comma-separated DNS servers")
 	dnsConcurrency := flags.Int("dns-concurrency", 512, "maximum concurrent DNS probes")
 	dedupBuckets := flags.Int("dedup-buckets", defaultDedupBuckets, "hash buckets for memory-bounded DuckDB deduplication")
+	bucketStart := flags.Int("bucket-start", 0, "inclusive starting hash bucket index for parallel finalize")
+	bucketEnd := flags.Int("bucket-end", -1, "inclusive ending hash bucket index (-1 = last bucket)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -346,7 +352,15 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 			return nil
 		}
 	}
-	for bucket := 0; bucket < *dedupBuckets; bucket++ {
+	startBucket := *bucketStart
+	endBucket := *bucketEnd
+	if endBucket < 0 || endBucket >= *dedupBuckets {
+		endBucket = *dedupBuckets - 1
+	}
+	if startBucket < 0 {
+		startBucket = 0
+	}
+	for bucket := startBucket; bucket <= endBucket; bucket++ {
 		joinedPath, err := deduplicateCandidatesBucket(ctx, *shardsDir, useParquet, bucket, *dedupBuckets)
 		if err != nil {
 			closeErr := writer.Close()
