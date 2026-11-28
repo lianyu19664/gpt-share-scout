@@ -4,17 +4,19 @@ candidate_rows AS (
         CAST(seq AS BIGINT) AS seq,
         lower(trim(hostname)) AS hostname,
         lower(trim(etld_plus_one)) AS etld_plus_one,
+        lower(trim(COALESCE(NULLIF(public_suffix, ''), regexp_extract(lower(trim(etld_plus_one)), '([^.]+)$', 1)))) AS public_suffix,
         origin,
         ct_evidence
     FROM read_json_auto('__CANDIDATE_PATH__', format = 'newline_delimited', union_by_name = true)
 ),
 deduped AS (
-    SELECT seq, hostname, etld_plus_one, origin, ct_evidence
+    SELECT seq, hostname, etld_plus_one, public_suffix, origin, ct_evidence
     FROM (
         SELECT
             seq,
             hostname,
             etld_plus_one,
+            public_suffix,
             origin,
             ct_evidence,
             row_number() OVER (PARTITION BY input.hostname ORDER BY input.seq) AS hostname_rank
@@ -34,7 +36,7 @@ covered_tlds AS (
 classified AS (
     SELECT
         c.*,
-        EXISTS (SELECT 1 FROM covered_tlds t WHERE t.covered_tld = regexp_extract(c.etld_plus_one, '([^.]+)$', 1)) AS tld_covered,
+        EXISTS (SELECT 1 FROM covered_tlds t WHERE t.covered_tld = c.public_suffix) AS tld_covered,
         EXISTS (SELECT 1 FROM zone_rows z WHERE z.apex = c.etld_plus_one) AS apex_covered
     FROM deduped c
 ),
@@ -46,11 +48,14 @@ ranked AS (
 )
 SELECT
     hostname,
+    etld_plus_one,
     origin,
     ct_evidence.log_url AS log_url,
     ct_evidence.entry_index AS entry_index,
+    ct_evidence.sct_timestamp AS sct_timestamp,
     ct_evidence.not_before AS not_before,
     ct_evidence.not_after AS not_after
 FROM ranked
 WHERE (tld_covered AND apex_covered)
    OR (NOT tld_covered AND uncovered_rank <= 20)
+ORDER BY hostname

@@ -15,8 +15,9 @@ type Candidate struct {
 // CtEvidence is a compact reference to the certificate that produced a
 // candidate hostname.
 type CtEvidence struct {
-	LogURL     string    `json:"log_url"`
-	EntryIndex uint64    `json:"entry_index"`
-	NotBefore  time.Time `json:"not_before"`
-	NotAfter   time.Time `json:"not_after"`
+	LogURL       string    `json:"log_url"`
+	EntryIndex   uint64    `json:"entry_index"`
+	SCTTimestamp time.Time `json:"sct_timestamp,omitempty"`
+	NotBefore    time.Time `json:"not_before"`
+	NotAfter     time.Time `json:"not_after"`
 }

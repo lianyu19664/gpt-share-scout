@@ -355,3 +355,43 @@ func TestPlanShardRangesIncrementalMinStart(t *testing.T) {
 		t.Fatalf("expected 0 parts when up-to-date, got %+v", none)
 	}
 }
+
+func TestMultiLevelPublicSuffixAndInfraNoise(t *testing.T) {
+	t.Parallel()
+	cases := map[string]string{
+		"example.com":    "com",
+		"example.co.uk":  "co.uk",
+		"example.com.au": "com.au",
+		"example.org.nz": "org.nz",
+		"example.com.br": "com.br",
+	}
+	for apex, want := range cases {
+		if got := extractTLD(apex); got != want {
+			t.Errorf("extractTLD(%q) = %q, want %q", apex, got, want)
+		}
+	}
+	if !isInfraNoiseSubdomain("mail.example.com", "example.com") {
+		t.Fatal("expected mail.example.com to be pruned as infra noise")
+	}
+	if !isInfraNoiseSubdomain("cpanel.example.co.uk", "example.co.uk") {
+		t.Fatal("expected cpanel.example.co.uk to be pruned as infra noise")
+	}
+	if isInfraNoiseSubdomain("example.com", "example.com") {
+		t.Fatal("apex domain must not be pruned")
+	}
+	if isInfraNoiseSubdomain("chat.example.com", "example.com") {
+		t.Fatal("business subdomain chat.example.com must not be pruned")
+	}
+}
+
+func TestParseTileReaderAssignsLocalIndex(t *testing.T) {
+	t.Parallel()
+	body := append(tileLeaf(1_700_000_000_000, []byte("c0")), tileLeaf(1_700_000_001_000, []byte("c1"))...)
+	entries, err := parseTile(body)
+	if err != nil {
+		t.Fatalf("parseTile failed: %v", err)
+	}
+	if len(entries) != 2 || entries[0].LocalIndex != 0 || entries[1].LocalIndex != 1 {
+		t.Fatalf("unexpected local indices: %+v", entries)
+	}
+}

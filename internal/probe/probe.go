@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"net/http"
@@ -64,8 +65,7 @@ type Client struct {
 	cfg          Config
 	dnsProber    *dns.Prober
 	globalSem    chan struct{}
-	perIPMu      sync.Mutex
-	perIPSem     map[netip.Addr]chan struct{}
+	perIPShards  [256]chan struct{}
 	wildcardMu   sync.Mutex
 	wildcardDeny map[string]time.Time
 	cdnPrefixes  []netip.Prefix
@@ -93,14 +93,17 @@ func NewClient(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init probe DNS resolver: %w", err)
 	}
-	return &Client{
+	c := &Client{
 		cfg:          cfg,
 		dnsProber:    prober,
 		globalSem:    make(chan struct{}, cfg.GlobalConcurrency),
-		perIPSem:     make(map[netip.Addr]chan struct{}),
 		wildcardDeny: make(map[string]time.Time),
 		cdnPrefixes:  defaultCDNPrefixes(),
-	}, nil
+	}
+	for i := range c.perIPShards {
+		c.perIPShards[i] = make(chan struct{}, cfg.PerIPConcurrency)
+	}
+	return c, nil
 }
 
 // IsWildcardSuppressed reports whether the apex domain is currently suppressed.
@@ -292,14 +295,10 @@ func (s *Session) acquirePrimaryIP(ctx context.Context) (netip.Addr, func()) {
 }
 
 func (c *Client) perIPSemaphore(addr netip.Addr) chan struct{} {
-	c.perIPMu.Lock()
-	defer c.perIPMu.Unlock()
-	if sem, ok := c.perIPSem[addr]; ok {
-		return sem
-	}
-	sem := make(chan struct{}, c.cfg.PerIPConcurrency)
-	c.perIPSem[addr] = sem
-	return sem
+	h := fnv.New32a()
+	b := addr.Unmap().As16()
+	_, _ = h.Write(b[:])
+	return c.perIPShards[h.Sum32()&255]
 }
 
 func (s *Session) dialPinned(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {

@@ -87,9 +87,18 @@ func (r *OpenSSLDecryptReader) fill() error {
 	total := len(r.tail)
 	r.tail = nil
 
+	zeroReads := 0
 	for total < aes.BlockSize*2 {
 		n, err := r.src.Read(buf[total:])
 		total += n
+		if n == 0 && err == nil {
+			zeroReads++
+			if zeroReads > 16 {
+				return fmt.Errorf("openssl decrypt: %w", io.ErrNoProgress)
+			}
+			continue
+		}
+		zeroReads = 0
 		if errors.Is(err, io.EOF) {
 			r.eof = true
 			break

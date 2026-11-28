@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"net/http"
@@ -36,7 +37,7 @@ var sqlTemplates embed.FS
 
 const (
 	defaultTimeout        = 30 * time.Second
-	defaultTileWorkers    = 32
+	defaultTileWorkers    = 24
 	maxTileResponseBytes  = 64 << 20
 	maxInMemSeenHostnames = 4_000_000
 	tileWidth             = 256
@@ -57,6 +58,15 @@ var cloudSuffixes = []string{"amazonaws.com", "cloudfront.net", "azurewebsites.n
 	"pages.dev", "workers.dev", "vercel.app", "herokuapp.com", "netlify.app",
 	"render.com", "fly.dev", "github.io", "gitlab.io", "trafficmanager.net",
 	"fastly.net", "akamaiedge.net",
+}
+
+var infraNoiseLabels = map[string]struct{}{
+	"mail": {}, "smtp": {}, "imap": {}, "pop": {}, "pop3": {},
+	"mx": {}, "mx1": {}, "mx2": {}, "mx3": {}, "mx4": {}, "mx5": {},
+	"webmail": {}, "cpanel": {}, "whm": {}, "autodiscover": {}, "autoconfig": {},
+	"cpcalendars": {}, "cpcontacts": {}, "ftp": {}, "sftp": {},
+	"ns1": {}, "ns2": {}, "ns3": {}, "ns4": {}, "ns5": {}, "ns6": {}, "ns7": {}, "ns8": {}, "ns9": {},
+	"dns": {}, "vpn": {}, "rdp": {}, "ssh": {},
 }
 
 // Config controls shard processing. A zero value uses production defaults.
@@ -192,6 +202,7 @@ type Checkpoint struct {
 // TileEntry is a decoded C2SP static CT TileLeaf entry. Data is either a final
 // leaf certificate or a precertificate entry.
 type TileEntry struct {
+	LocalIndex     uint64
 	CertificateDER []byte
 	Precertificate bool
 	Timestamp      time.Time
@@ -394,14 +405,32 @@ func isLetsEncryptShard(shard Shard) bool {
 }
 
 type candidateRecord struct {
-	Seq         uint64            `json:"seq"`
-	Hostname    string            `json:"hostname"`
-	EtldPlusOne string            `json:"etld_plus_one"`
-	Origin      string            `json:"origin"`
-	CtEvidence  *model.CtEvidence `json:"ct_evidence,omitempty"`
+	Seq          uint64            `json:"seq"`
+	Hostname     string            `json:"hostname"`
+	EtldPlusOne  string            `json:"etld_plus_one"`
+	PublicSuffix string            `json:"public_suffix"`
+	Origin       string            `json:"origin"`
+	CtEvidence   *model.CtEvidence `json:"ct_evidence,omitempty"`
+}
+
+type seenShard struct {
+	mu    sync.Mutex
+	hosts map[string]struct{}
+}
+
+type uncoveredShard struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func fnvShardIdx(s string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum64() & 15
 }
 
 func streamCandidates(ctx context.Context, client *http.Client, shard Shard, treeSize uint64, cutoff time.Time, cfg Config, filter *zonefilter.Filter) (resultPath string, retErr error) {
+	started := time.Now()
 	candidateFile, err := os.CreateTemp(os.TempDir(), "gpt-share-scout-candidates-*.jsonl")
 	if err != nil {
 		return "", fmt.Errorf("create candidate stream: %w", err)
@@ -422,31 +451,41 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 	}
 	logURL := firstNonEmpty(shard.LogURL, shard.MonitoringURL)
 	var seq atomic.Uint64
+	var totalSeen atomic.Uint64
+	var keptCount atomic.Uint64
+	var infraDropped atomic.Uint64
+	var tilesScanned atomic.Uint64
 	var writeMu sync.Mutex
-	var seenMu sync.Mutex
-	seenHosts := make(map[string]struct{}, 65536)
-	var uncoveredMu sync.Mutex
-	uncoveredCounts := make(map[string]int, 4096)
-	allowUncoveredApex := func(apex string) bool {
-		uncoveredMu.Lock()
-		defer uncoveredMu.Unlock()
-		if uncoveredCounts[apex] >= 20 {
-			return false
-		}
-		uncoveredCounts[apex]++
-		return true
+
+	const perShardLimit = maxInMemSeenHostnames / 16
+	var seenShards [16]seenShard
+	var uncoveredShards [16]uncoveredShard
+	for i := range seenShards {
+		seenShards[i].hosts = make(map[string]struct{}, 4096)
+		uncoveredShards[i].counts = make(map[string]int, 256)
 	}
 	markSeen := func(hostname string) bool {
-		seenMu.Lock()
-		if _, ok := seenHosts[hostname]; ok {
-			seenMu.Unlock()
+		sh := &seenShards[fnvShardIdx(hostname)]
+		sh.mu.Lock()
+		if _, ok := sh.hosts[hostname]; ok {
+			sh.mu.Unlock()
 			return true
 		}
-		if len(seenHosts) < maxInMemSeenHostnames {
-			seenHosts[hostname] = struct{}{}
+		if len(sh.hosts) < perShardLimit {
+			sh.hosts[hostname] = struct{}{}
 		}
-		seenMu.Unlock()
+		sh.mu.Unlock()
 		return false
+	}
+	allowUncoveredApex := func(apex string) bool {
+		sh := &uncoveredShards[fnvShardIdx(apex)]
+		sh.mu.Lock()
+		defer sh.mu.Unlock()
+		if sh.counts[apex] >= 20 {
+			return false
+		}
+		sh.counts[apex]++
+		return true
 	}
 
 	flushBuf := func(buf *bytes.Buffer) error {
@@ -459,7 +498,7 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 		return err
 	}
 
-	processEntry := func(buf *bytes.Buffer, entry TileEntry) error {
+	processEntry := func(buf *bytes.Buffer, tile uint64, entry TileEntry) error {
 		if entry.Precertificate || len(entry.CertificateDER) == 0 {
 			return nil
 		}
@@ -470,6 +509,7 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 		if !cert.NotAfter.After(now) || hasPoisonExtension(cert) {
 			return nil
 		}
+		globalEntryIdx := tile*tileWidth + entry.LocalIndex
 		for _, hostname := range certificateNames(cert) {
 			apex := registrableApex(hostname)
 			if apex == "" {
@@ -478,9 +518,14 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 			if isCloudSuffix(hostname) || isCloudSuffix(apex) || isParkedDomain(hostname) || isParkedDomain(apex) {
 				continue
 			}
+			if isInfraNoiseSubdomain(hostname, apex) {
+				infraDropped.Add(1)
+				continue
+			}
+			totalSeen.Add(1)
+			pubSuffix := extractTLD(apex)
 			if filter != nil {
-				tld := extractTLD(apex)
-				if filter.IsCoveredTLD(tld) {
+				if filter.IsCoveredTLD(pubSuffix) {
 					if !filter.ContainsApex(apex) {
 						continue
 					}
@@ -491,17 +536,20 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 			if markSeen(hostname) {
 				continue
 			}
-			entrySeq := seq.Add(1) - 1
+			recSeq := seq.Add(1) - 1
+			keptCount.Add(1)
 			record := candidateRecord{
-				Seq:         entrySeq,
-				Hostname:    hostname,
-				EtldPlusOne: apex,
-				Origin:      "ct",
+				Seq:          recSeq,
+				Hostname:     hostname,
+				EtldPlusOne:  apex,
+				PublicSuffix: pubSuffix,
+				Origin:       "ct",
 				CtEvidence: &model.CtEvidence{
-					LogURL:     logURL,
-					EntryIndex: entrySeq,
-					NotBefore:  cert.NotBefore,
-					NotAfter:   cert.NotAfter,
+					LogURL:       logURL,
+					EntryIndex:   globalEntryIdx,
+					SCTTimestamp: entry.Timestamp,
+					NotBefore:    cert.NotBefore,
+					NotAfter:     cert.NotAfter,
 				},
 			}
 			line, err := json.Marshal(record)
@@ -514,10 +562,11 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 		return nil
 	}
 
-	if err := streamTiles(ctx, client, shard.MonitoringURL, treeSize, cutoff, cfg, func(body []byte) error {
+	if err := streamTiles(ctx, client, shard.MonitoringURL, treeSize, cutoff, cfg, func(tile uint64, body []byte) error {
+		tilesScanned.Add(1)
 		var tileBuf bytes.Buffer
 		if err := parseTileReader(bytes.NewReader(body), func(entry TileEntry) error {
-			return processEntry(&tileBuf, entry)
+			return processEntry(&tileBuf, tile, entry)
 		}); err != nil {
 			return err
 		}
@@ -538,10 +587,22 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 		return "", fmt.Errorf("close candidate stream: %w", err)
 	}
 	removeOnError = false
+	elapsed := time.Since(started)
+	tiles := tilesScanned.Load()
+	tps := float64(tiles) / mathMax(elapsed.Seconds(), 0.001)
+	fmt.Fprintf(os.Stderr, "scan metrics [%s]: tiles=%d elapsed=%s rate=%.1f tiles/s candidates_seen=%d kept=%d infra_pruned=%d\n",
+		shard.Name, tiles, elapsed.Round(time.Millisecond), tps, totalSeen.Load(), keptCount.Load(), infraDropped.Load())
 	return path, nil
 }
 
-func streamTiles(ctx context.Context, client *http.Client, monitoringURL string, treeSize uint64, cutoff time.Time, cfg Config, handleTile func([]byte) error) error {
+func mathMax(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func streamTiles(ctx context.Context, client *http.Client, monitoringURL string, treeSize uint64, cutoff time.Time, cfg Config, handleTile func(uint64, []byte) error) error {
 	lastTile := (treeSize - 1) / tileWidth
 	var firstTile, endTile uint64
 	if cfg.HasRange {
@@ -612,7 +673,7 @@ func streamTiles(ctx context.Context, client *http.Client, monitoringURL string,
 					recordErr(err)
 					return
 				}
-				if err := handleTile(body); err != nil {
+				if err := handleTile(tile, body); err != nil {
 					recordErr(fmt.Errorf("parse tile %d: %w", tile, err))
 					return
 				}
@@ -675,11 +736,32 @@ func tileHasTimestamp(entries []TileEntry, cutoff time.Time) bool {
 }
 
 func extractTLD(apex string) string {
-	idx := strings.LastIndexByte(apex, '.')
-	if idx < 0 || idx+1 >= len(apex) {
-		return apex
+	norm := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(apex)), ".")
+	if norm == "" {
+		return ""
 	}
-	return apex[idx+1:]
+	suffix, _ := publicsuffix.PublicSuffix(norm)
+	if suffix != "" {
+		return strings.ToLower(suffix)
+	}
+	idx := strings.LastIndexByte(norm, '.')
+	if idx < 0 || idx+1 >= len(norm) {
+		return norm
+	}
+	return norm[idx+1:]
+}
+
+func isInfraNoiseSubdomain(hostname, apex string) bool {
+	if hostname == apex || len(hostname) <= len(apex) {
+		return false
+	}
+	dot := strings.IndexByte(hostname, '.')
+	if dot <= 0 {
+		return false
+	}
+	firstLabel := hostname[:dot]
+	_, noise := infraNoiseLabels[firstLabel]
+	return noise
 }
 
 func writeCandidatesStreamToParquet(ctx context.Context, cfg Config, candidatePath, outPath string) error {
@@ -698,9 +780,9 @@ func writeCandidatesStreamToParquet(ctx context.Context, cfg Config, candidatePa
 	defer cancel()
 	var copySQL string
 	if info.Size() == 0 {
-		copySQL = "COPY (SELECT ''::VARCHAR AS hostname, ''::VARCHAR AS origin, ''::VARCHAR AS log_url, 0::UBIGINT AS entry_index, TIMESTAMP '1970-01-01 00:00:00' AS not_before, TIMESTAMP '1970-01-01 00:00:00' AS not_after WHERE FALSE) TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD);"
+		copySQL = "COPY (SELECT ''::VARCHAR AS hostname, ''::VARCHAR AS etld_plus_one, ''::VARCHAR AS origin, ''::VARCHAR AS log_url, 0::UBIGINT AS entry_index, TIMESTAMP '1970-01-01 00:00:00' AS sct_timestamp, TIMESTAMP '1970-01-01 00:00:00' AS not_before, TIMESTAMP '1970-01-01 00:00:00' AS not_after WHERE FALSE) TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 500000);"
 	} else {
-		copySQL = "SET preserve_insertion_order=false; SET threads=2; SET memory_limit='8GB'; COPY (SELECT hostname, first(origin) AS origin, first(ct_evidence).log_url AS log_url, first(ct_evidence).entry_index AS entry_index, first(ct_evidence).not_before AS not_before, first(ct_evidence).not_after AS not_after FROM read_json_auto('" + sqlQuote(candidatePath) + "', format='newline_delimited', union_by_name=true) GROUP BY hostname) TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD);"
+		copySQL = "SET preserve_insertion_order=false; SET threads=2; SET memory_limit='7GB'; COPY (SELECT hostname, first(etld_plus_one) AS etld_plus_one, first(origin) AS origin, first(ct_evidence).log_url AS log_url, first(ct_evidence).entry_index AS entry_index, first(ct_evidence).sct_timestamp AS sct_timestamp, first(ct_evidence).not_before AS not_before, first(ct_evidence).not_after AS not_after FROM read_json_auto('" + sqlQuote(candidatePath) + "', format='newline_delimited', union_by_name=true) GROUP BY hostname ORDER BY hostname) TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 500000);"
 	}
 	cmd := newDuckDBCommand(commandCtx, duckdb, "-c", copySQL)
 	output, err := cmd.CombinedOutput()
@@ -729,7 +811,7 @@ func intersectCandidatesToParquet(ctx context.Context, cfg Config, candidatePath
 	defer cancel()
 	var copySQL string
 	if info.Size() == 0 {
-		copySQL = "COPY (SELECT ''::VARCHAR AS hostname, ''::VARCHAR AS origin, ''::VARCHAR AS log_url, 0::UBIGINT AS entry_index, TIMESTAMP '1970-01-01 00:00:00' AS not_before, TIMESTAMP '1970-01-01 00:00:00' AS not_after WHERE FALSE) TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD);"
+		copySQL = "COPY (SELECT ''::VARCHAR AS hostname, ''::VARCHAR AS etld_plus_one, ''::VARCHAR AS origin, ''::VARCHAR AS log_url, 0::UBIGINT AS entry_index, TIMESTAMP '1970-01-01 00:00:00' AS sct_timestamp, TIMESTAMP '1970-01-01 00:00:00' AS not_before, TIMESTAMP '1970-01-01 00:00:00' AS not_after WHERE FALSE) TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 500000);"
 	} else {
 		template, err := sqlTemplates.ReadFile("sql/intersect_zones.sql")
 		if err != nil {
@@ -737,7 +819,7 @@ func intersectCandidatesToParquet(ctx context.Context, cfg Config, candidatePath
 		}
 		sql := strings.ReplaceAll(string(template), "__CANDIDATE_PATH__", sqlQuote(candidatePath))
 		sql = strings.ReplaceAll(sql, "__PARQUET_PATH__", sqlQuote(cfg.ZonesParquet))
-		copySQL = "SET preserve_insertion_order=false; SET threads=2; SET memory_limit='8GB'; COPY (" + sql + ") TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD);"
+		copySQL = "SET preserve_insertion_order=false; SET threads=2; SET memory_limit='7GB'; COPY (" + sql + ") TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 500000);"
 	}
 	cmd := newDuckDBCommand(commandCtx, duckdb, "-c", copySQL)
 	output, err := cmd.CombinedOutput()
@@ -1034,9 +1116,12 @@ func fetchBodyWithRetry(ctx context.Context, client *http.Client, endpoint, fall
 		}
 
 		contentType := resp.Header.Get("Content-Type")
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 		closeErr := resp.Body.Close()
 		cancel()
+		if readErr == nil && int64(len(body)) > maxBytes {
+			return nil, "", fmt.Errorf("response body exceeds limit of %d bytes", maxBytes)
+		}
 		if readErr != nil {
 			lastErr = readErr
 			if !isRetryableErr(ctx, readErr) || attempt == maxAttempts-1 {
@@ -1123,6 +1208,7 @@ func parseTile(body []byte) ([]TileEntry, error) {
 func parseTileReader(reader io.Reader, callback func(TileEntry) error) error {
 	var timestampBytes [8]byte
 	var entryTypeBytes [2]byte
+	var localIdx uint64
 	for {
 		read, err := io.ReadFull(reader, timestampBytes[:])
 		if err == io.EOF && read == 0 {
@@ -1136,7 +1222,8 @@ func parseTileReader(reader io.Reader, callback func(TileEntry) error) error {
 		}
 		timestamp := time.UnixMilli(int64(binary.BigEndian.Uint64(timestampBytes[:]))).UTC()
 		entryType := binary.BigEndian.Uint16(entryTypeBytes[:])
-		entry := TileEntry{Timestamp: timestamp}
+		entry := TileEntry{LocalIndex: localIdx, Timestamp: timestamp}
+		localIdx++
 		switch entryType {
 		case 0:
 			certificate, err := readThreeByteBytes(reader, "certificate")

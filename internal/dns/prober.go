@@ -19,8 +19,8 @@ import (
 )
 
 const (
-	defaultTimeout     = 5 * time.Second
-	defaultConcurrency = 512
+	defaultTimeout     = 2 * time.Second
+	defaultConcurrency = 1024
 )
 
 var (
@@ -29,13 +29,19 @@ var (
 	ErrNoPublicAddress = errors.New("no public unicast address")
 )
 
-var DefaultServers = []string{"1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53"}
+var DefaultServers = []string{
+	"1.1.1.1:53", "1.0.0.1:53",
+	"8.8.8.8:53", "8.8.4.4:53",
+	"9.9.9.9:53", "149.112.112.112:53",
+	"208.67.222.222:53", "208.67.220.220:53",
+}
 
 type Config struct {
 	Servers     []string
 	Timeout     time.Duration
 	Concurrency int
 	DNSServers  []string
+	SkipAAAA    bool
 }
 
 func DefaultConfig() Config {
@@ -73,7 +79,7 @@ func NewProber(config Config) (*Prober, error) {
 	if len(servers) == 0 {
 		return nil, errors.New("at least one DNS server is required")
 	}
-	return &Prober{servers: servers, timeout: config.Timeout, concurrency: config.Concurrency, deadApex: make(map[string]struct{})}, nil
+	return &Prober{servers: servers, timeout: config.Timeout, concurrency: config.Concurrency, skipAAAA: config.SkipAAAA, deadApex: make(map[string]struct{})}, nil
 }
 
 // Probe resolves every hostname with a newly configured resolver pool.
@@ -89,9 +95,32 @@ type Prober struct {
 	servers     []string
 	timeout     time.Duration
 	concurrency int
+	skipAAAA    bool
 	next        atomic.Uint64
 	deadMu      sync.RWMutex
 	deadApex    map[string]struct{}
+	statTotal   atomic.Uint64
+	statLive    atomic.Uint64
+	statNX      atomic.Uint64
+	statRetries atomic.Uint64
+}
+
+// Stats captures cumulative DNS probing telemetry.
+type Stats struct {
+	Total    uint64
+	Live     uint64
+	NXDomain uint64
+	Retries  uint64
+}
+
+// Stats returns a snapshot of cumulative DNS probing counters.
+func (p *Prober) Stats() Stats {
+	return Stats{
+		Total:    p.statTotal.Load(),
+		Live:     p.statLive.Load(),
+		NXDomain: p.statNX.Load(),
+		Retries:  p.statRetries.Load(),
+	}
 }
 
 type ProbeResult struct {
@@ -122,6 +151,7 @@ func (p *Prober) Probe(ctx context.Context, hostname string) (ProbeResult, error
 		return result, result.Err
 	}
 
+	p.statTotal.Add(1)
 	aRecords, err := p.exchange(ctx, host, mdns.TypeA)
 	if err != nil {
 		if errors.Is(err, ErrNXDomain) {
@@ -129,13 +159,19 @@ func (p *Prober) Probe(ctx context.Context, hostname string) (ProbeResult, error
 				p.markDead(apex)
 			}
 			result.NXDomain = true
+			p.statNX.Add(1)
 		}
 		result.Err = err
 		return result, err
 	}
 	result.Addresses = append(result.Addresses, publicAddresses(aRecords, mdns.TypeA)...)
 	if len(result.Addresses) > 0 {
+		p.statLive.Add(1)
 		return result, nil
+	}
+	if p.skipAAAA {
+		result.Err = fmt.Errorf("probe %s: %w", host, ErrNoPublicAddress)
+		return result, result.Err
 	}
 
 	aaaaRecords, err := p.exchange(ctx, host, mdns.TypeAAAA)
@@ -154,6 +190,7 @@ func (p *Prober) Probe(ctx context.Context, hostname string) (ProbeResult, error
 		result.Err = fmt.Errorf("probe %s: %w", host, ErrNoPublicAddress)
 		return result, result.Err
 	}
+	p.statLive.Add(1)
 	return result, nil
 }
 
@@ -209,30 +246,51 @@ func (p *Prober) ProbeAll(ctx context.Context, hostnames []string) ([]ProbeResul
 }
 
 func (p *Prober) exchange(ctx context.Context, hostname string, qtype uint16) (*mdns.Msg, error) {
-	queryContext, cancel := context.WithTimeout(ctx, p.timeout)
-	defer cancel()
-	request := new(mdns.Msg)
-	request.SetQuestion(mdns.Fqdn(hostname), qtype)
-	server := p.servers[p.next.Add(1)%uint64(len(p.servers))]
-	client := &mdns.Client{Net: "udp", Timeout: p.timeout, Dialer: &net.Dialer{Timeout: p.timeout}}
-	response, elapsed, err := client.ExchangeContext(queryContext, request, server)
-	if err != nil {
-		return nil, fmt.Errorf("DNS %s query for %s via %s after %s: %w", mdns.TypeToString[qtype], hostname, server, elapsed, err)
+	startIdx := p.next.Add(1)
+	maxTries := len(p.servers)
+	if maxTries > 3 {
+		maxTries = 3
 	}
-	if response == nil {
-		return nil, fmt.Errorf("DNS %s query for %s via %s: empty response", mdns.TypeToString[qtype], hostname, server)
-	}
-	if response.Rcode == mdns.RcodeNameError {
-		return response, fmt.Errorf("DNS %s query for %s via %s: %w", mdns.TypeToString[qtype], hostname, server, ErrNXDomain)
-	}
-	if response.Rcode != mdns.RcodeSuccess {
+	var lastErr error
+	for attempt := 0; attempt < maxTries; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if attempt > 0 {
+			p.statRetries.Add(1)
+		}
+		server := p.servers[(startIdx+uint64(attempt))%uint64(len(p.servers))]
+		queryContext, cancel := context.WithTimeout(ctx, p.timeout)
+		request := new(mdns.Msg)
+		request.SetQuestion(mdns.Fqdn(hostname), qtype)
+		client := &mdns.Client{Net: "udp", Timeout: p.timeout, Dialer: &net.Dialer{Timeout: p.timeout}}
+		response, elapsed, err := client.ExchangeContext(queryContext, request, server)
+		cancel()
+		if err != nil {
+			lastErr = fmt.Errorf("DNS %s query for %s via %s after %s: %w", mdns.TypeToString[qtype], hostname, server, elapsed, err)
+			continue
+		}
+		if response == nil {
+			lastErr = fmt.Errorf("DNS %s query for %s via %s: empty response", mdns.TypeToString[qtype], hostname, server)
+			continue
+		}
+		if response.Rcode == mdns.RcodeNameError {
+			return response, fmt.Errorf("DNS %s query for %s via %s: %w", mdns.TypeToString[qtype], hostname, server, ErrNXDomain)
+		}
+		if response.Rcode == mdns.RcodeSuccess {
+			return response, nil
+		}
 		code := mdns.RcodeToString[response.Rcode]
 		if code == "" {
 			code = strconv.Itoa(response.Rcode)
 		}
-		return nil, fmt.Errorf("DNS %s query for %s via %s returned %s", mdns.TypeToString[qtype], hostname, server, code)
+		lastErr = fmt.Errorf("DNS %s query for %s via %s returned %s", mdns.TypeToString[qtype], hostname, server, code)
+		// Fail over to another upstream on SERVFAIL / REFUSED / NOTIMP.
+		if response.Rcode != mdns.RcodeServerFailure && response.Rcode != mdns.RcodeRefused {
+			return nil, lastErr
+		}
 	}
-	return response, nil
+	return nil, lastErr
 }
 
 func publicAddresses(response *mdns.Msg, qtype uint16) []netip.Addr {

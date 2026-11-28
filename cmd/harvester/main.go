@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gpt-share-scout/internal/ct"
@@ -233,7 +234,7 @@ func runScanShard(ctx context.Context, args []string) error {
 	zonesParquet := flags.String("zones-parquet", "zones.parquet", "zones parquet path")
 	zonesFilter := flags.String("zones-filter", "", "optional Binary Fuse16 zone filter (.bff) for in-memory pruning")
 	maxTiles := flags.Int("max-tiles", 0, "maximum CT data tiles to fetch, or zero for unlimited")
-	tileConcurrency := flags.Int("tile-concurrency", 32, "concurrent CT tile workers per shard")
+	tileConcurrency := flags.Int("tile-concurrency", 24, "concurrent CT tile workers per shard")
 	startTile := flags.Uint64("start-tile", 0, "inclusive start CT tile index for sub-shard range")
 	endTile := flags.Uint64("end-tile", 0, "inclusive end CT tile index for sub-shard range")
 	treeSize := flags.Uint64("tree-size", 0, "pinned CT checkpoint tree size for sub-shard range")
@@ -289,7 +290,8 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 	shardsDir := flags.String("shards-dir", ".", "directory containing shard_*.parquet or shard_*.jsonl.zst")
 	out := flags.String("out", "", "final JSONL Zstandard path")
 	dnsServers := flags.String("dns-servers", "", "comma-separated DNS servers")
-	dnsConcurrency := flags.Int("dns-concurrency", 512, "maximum concurrent DNS probes")
+	dnsConcurrency := flags.Int("dns-concurrency", 1024, "maximum concurrent DNS probes")
+	skipAAAA := flags.Bool("skip-aaaa", true, "skip AAAA fallback queries when A record has no public address")
 	dedupBuckets := flags.Int("dedup-buckets", defaultDedupBuckets, "hash buckets for memory-bounded DuckDB deduplication")
 	bucketStart := flags.Int("bucket-start", 0, "inclusive starting hash bucket index for parallel finalize")
 	bucketEnd := flags.Int("bucket-end", -1, "inclusive ending hash bucket index (-1 = last bucket)")
@@ -325,6 +327,7 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 		config.Servers = splitComma(*dnsServers)
 	}
 	config.Concurrency = *dnsConcurrency
+	config.SkipAAAA = *skipAAAA
 	prober, err := dns.NewProber(config)
 	if err != nil {
 		return fmt.Errorf("create DNS prober: %w", err)
@@ -360,13 +363,19 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 	if startBucket < 0 {
 		startBucket = 0
 	}
+	finStart := time.Now()
+	var totalUnique uint64
 	for bucket := startBucket; bucket <= endBucket; bucket++ {
+		bStart := time.Now()
 		joinedPath, err := deduplicateCandidatesBucket(ctx, *shardsDir, useParquet, bucket, *dedupBuckets)
 		if err != nil {
 			closeErr := writer.Close()
 			return fmt.Errorf("deduplicate candidates (bucket %d/%d): %w", bucket+1, *dedupBuckets, errors.Join(err, closeErr))
 		}
-		streamErr := streamFinalizeCandidates(ctx, prober, writer, joinedPath, *dnsConcurrency)
+		dedupDur := time.Since(bStart)
+		pStart := time.Now()
+		bucketUnique, streamErr := streamFinalizeCandidates(ctx, prober, writer, joinedPath, *dnsConcurrency)
+		totalUnique += bucketUnique
 		removeErr := os.Remove(joinedPath)
 		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			retErr = errors.Join(retErr, fmt.Errorf("remove temporary deduplicated candidates: %w", removeErr))
@@ -375,31 +384,85 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 			closeErr := writer.Close()
 			return fmt.Errorf("finalize candidates (bucket %d/%d): %w", bucket+1, *dedupBuckets, errors.Join(streamErr, closeErr))
 		}
+		fmt.Fprintf(os.Stderr, "finalize bucket %d/%d: unique=%d dedup=%s probe=%s\n",
+			bucket+1, *dedupBuckets, bucketUnique, dedupDur.Round(time.Millisecond), time.Since(pStart).Round(time.Millisecond))
 	}
+	stats := prober.Stats()
+	elapsed := time.Since(finStart)
+	qps := float64(stats.Total) / elapsed.Seconds()
+	livePct := 0.0
+	if stats.Total > 0 {
+		livePct = float64(stats.Live) * 100.0 / float64(stats.Total)
+	}
+	fmt.Fprintf(os.Stderr, "finalize metrics [buckets %d..%d/%d]: unique=%d probed=%d live=%d (%.2f%%) nxdomain=%d retries=%d elapsed=%s qps=%.1f\n",
+		startBucket, endBucket, *dedupBuckets, totalUnique, stats.Total, stats.Live, livePct, stats.NXDomain, stats.Retries, elapsed.Round(time.Millisecond), qps)
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("close final output: %w", err)
 	}
 	return retErr
 }
 
-func deduplicateCandidatesBucket(ctx context.Context, shardsDir string, useParquet bool, bucket, buckets int) (string, error) {
-	templateName := "sql/finalize.sql"
-	glob := filepath.Join(shardsDir, "shard_*.jsonl.zst")
-	if useParquet {
-		templateName = "sql/finalize_parquet.sql"
-		glob = filepath.Join(shardsDir, "shard_*.parquet")
-	}
-	template, err := sqlTemplates.ReadFile(templateName)
+func inspectParquetColumns(ctx context.Context, glob string) map[string]bool {
+	cols := make(map[string]bool)
+	qCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	sql := "SELECT column_name FROM (DESCRIBE SELECT * FROM read_parquet('" + sqlQuote(glob) + "', union_by_name=true) LIMIT 0);"
+	cmd := newDuckDBCommand(qCtx, "duckdb", "-csv", "-noheader", "-c", sql)
+	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("read embedded finalize SQL %q: %w", templateName, err)
+		return cols
 	}
-	bucketFilter := ""
-	if buckets > 1 {
-		bucketFilter = fmt.Sprintf("WHERE (hash(hostname) %% %d) = %d", buckets, bucket)
+	for _, line := range strings.Split(string(out), "\n") {
+		name := strings.ToLower(strings.Trim(strings.TrimSpace(line), `"`))
+		if name != "" {
+			cols[name] = true
+		}
 	}
-	sql := strings.ReplaceAll(string(template), "__SHARDS_GLOB__", sqlQuote(glob))
-	sql = strings.ReplaceAll(sql, "__BUCKET_FILTER__", bucketFilter)
-	sql = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
+	return cols
+}
+
+func deduplicateCandidatesBucket(ctx context.Context, shardsDir string, useParquet bool, bucket, buckets int) (string, error) {
+	var sql string
+	if useParquet {
+		glob := filepath.Join(shardsDir, "shard_*.parquet")
+		cols := inspectParquetColumns(ctx, glob)
+		sctExpr := "'' AS sct_timestamp"
+		if cols["sct_timestamp"] {
+			sctExpr = "first(sct_timestamp) AS sct_timestamp"
+		}
+		hashKey := "hostname"
+		if cols["etld_plus_one"] {
+			hashKey = "COALESCE(NULLIF(etld_plus_one, ''), hostname)"
+		}
+		bucketFilter := ""
+		if buckets > 1 {
+			bucketFilter = fmt.Sprintf("WHERE (hash(%s) %% %d) = %d", hashKey, buckets, bucket)
+		}
+		sql = fmt.Sprintf(`SELECT
+  hostname,
+  first(origin) AS origin,
+  first(log_url) AS log_url,
+  first(entry_index) AS entry_index,
+  %s,
+  first(not_before) AS not_before,
+  first(not_after) AS not_after
+FROM read_parquet('%s', union_by_name=true)
+%s
+GROUP BY hostname`, sctExpr, sqlQuote(glob), bucketFilter)
+	} else {
+		template, err := sqlTemplates.ReadFile("sql/finalize.sql")
+		if err != nil {
+			return "", fmt.Errorf("read embedded finalize SQL: %w", err)
+		}
+		glob := filepath.Join(shardsDir, "shard_*.jsonl.zst")
+		bucketFilter := ""
+		if buckets > 1 {
+			bucketFilter = fmt.Sprintf("WHERE (hash(hostname) %% %d) = %d", buckets, bucket)
+		}
+		sql = strings.ReplaceAll(string(template), "__SHARDS_GLOB__", sqlQuote(glob))
+		sql = strings.ReplaceAll(sql, "__BUCKET_FILTER__", bucketFilter)
+		sql = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
+	}
 	joinedFile, err := os.CreateTemp(os.TempDir(), fmt.Sprintf("gpt-share-scout-finalize-b%02d-*.csv", bucket))
 	if err != nil {
 		return "", fmt.Errorf("create temporary deduplicated candidates: %w", err)
@@ -409,9 +472,9 @@ func deduplicateCandidatesBucket(ctx context.Context, shardsDir string, useParqu
 		removeErr := os.Remove(joinedPath)
 		return "", errors.Join(fmt.Errorf("close temporary deduplicated candidates: %w", err), removeErr)
 	}
-	commandCtx, cancel := context.WithTimeout(ctx, 25*time.Minute)
+	commandCtx, cancel := context.WithTimeout(ctx, 45*time.Minute)
 	defer cancel()
-	copySQL := "SET preserve_insertion_order=false; SET threads=2; SET memory_limit='10GB'; COPY (" + sql + ") TO '" + sqlQuote(joinedPath) + "' (FORMAT CSV, HEADER TRUE);"
+	copySQL := "SET preserve_insertion_order=false; SET threads=2; SET memory_limit='7GB'; COPY (" + sql + ") TO '" + sqlQuote(joinedPath) + "' (FORMAT CSV, HEADER TRUE);"
 	cmd := newDuckDBCommand(commandCtx, "duckdb", "-c", copySQL)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -444,10 +507,10 @@ func shardsHaveCandidates(ctx context.Context, shardsDir string) (bool, error) {
 	return false, nil
 }
 
-func streamFinalizeCandidates(ctx context.Context, prober *dns.Prober, writer *model.JSONLZstdWriter, path string, batchSize int) (retErr error) {
+func streamFinalizeCandidates(ctx context.Context, prober *dns.Prober, writer *model.JSONLZstdWriter, path string, concurrency int) (uniqueCount uint64, retErr error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("open deduplicated candidates: %w", err)
+		return 0, fmt.Errorf("open deduplicated candidates: %w", err)
 	}
 	defer func() {
 		if closeErr := file.Close(); closeErr != nil {
@@ -457,7 +520,7 @@ func streamFinalizeCandidates(ctx context.Context, prober *dns.Prober, writer *m
 	reader := csv.NewReader(file)
 	header, err := reader.Read()
 	if err != nil {
-		return fmt.Errorf("read deduplicated candidate header: %w", err)
+		return 0, fmt.Errorf("read deduplicated candidate header: %w", err)
 	}
 	columns := make(map[string]int, len(header))
 	for index, name := range header {
@@ -465,63 +528,128 @@ func streamFinalizeCandidates(ctx context.Context, prober *dns.Prober, writer *m
 	}
 	for _, name := range []string{"hostname", "origin", "log_url", "entry_index", "not_before", "not_after"} {
 		if _, ok := columns[name]; !ok {
-			return fmt.Errorf("deduplicated candidate output missing %q", name)
+			return 0, fmt.Errorf("deduplicated candidate output missing %q", name)
 		}
 	}
-	if batchSize < 1 {
-		batchSize = 512
+	sctCol, hasSCT := columns["sct_timestamp"]
+	if concurrency < 1 {
+		concurrency = 1024
 	}
-	batch := make([]model.Candidate, 0, batchSize)
-	flush := func() error {
-		if len(batch) == 0 {
-			return nil
-		}
-		results, err := prober.ProbeAll(ctx, candidateHostnames(batch))
-		if err != nil {
-			return fmt.Errorf("probe candidate batch: %w", err)
-		}
-		for index, result := range results {
-			if len(result.Addresses) == 0 {
-				continue
+
+	pipeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan model.Candidate, concurrency*4)
+	live := make(chan model.Candidate, concurrency*2)
+
+	var writeErr error
+	var writeDone sync.WaitGroup
+	writeDone.Add(1)
+	go func() {
+		defer writeDone.Done()
+		for cand := range live {
+			if err := writer.Write(pipeCtx, cand); err != nil {
+				writeErr = fmt.Errorf("write live candidate %q: %w", cand.Hostname, err)
+				cancel()
+				return
 			}
-			if err := writer.Write(ctx, batch[index]); err != nil {
-				return fmt.Errorf("write live candidate %q: %w", batch[index].Hostname, err)
-			}
 		}
-		batch = batch[:0]
-		return nil
+	}()
+
+	var workerWG sync.WaitGroup
+	workerWG.Add(concurrency)
+	for i := 0; i < concurrency; i++ {
+		go func() {
+			defer workerWG.Done()
+			for cand := range jobs {
+				if pipeCtx.Err() != nil {
+					return
+				}
+				res, _ := prober.Probe(pipeCtx, cand.Hostname)
+				if len(res.Addresses) == 0 {
+					continue
+				}
+				select {
+				case live <- cand:
+				case <-pipeCtx.Done():
+					return
+				}
+			}
+		}()
 	}
+
+	var readErr error
 	for {
 		row, err := reader.Read()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("read deduplicated candidate: %w", err)
+			readErr = fmt.Errorf("read deduplicated candidate: %w", err)
+			break
 		}
 		if len(row) != len(header) {
-			return fmt.Errorf("deduplicated candidate row has %d columns, want %d", len(row), len(header))
+			readErr = fmt.Errorf("deduplicated candidate row has %d columns, want %d", len(row), len(header))
+			break
 		}
 		entryIndex, err := strconv.ParseUint(row[columns["entry_index"]], 10, 64)
 		if err != nil {
-			return fmt.Errorf("parse candidate entry index: %w", err)
+			readErr = fmt.Errorf("parse candidate entry index: %w", err)
+			break
 		}
 		notBefore, err := parseDuckTime(row[columns["not_before"]])
 		if err != nil {
-			return fmt.Errorf("parse candidate not_before: %w", err)
+			readErr = fmt.Errorf("parse candidate not_before: %w", err)
+			break
 		}
 		notAfter, err := parseDuckTime(row[columns["not_after"]])
 		if err != nil {
-			return fmt.Errorf("parse candidate not_after: %w", err)
+			readErr = fmt.Errorf("parse candidate not_after: %w", err)
+			break
 		}
-		batch = append(batch, model.Candidate{Hostname: row[columns["hostname"]], Origin: row[columns["origin"]], CtEvidence: &model.CtEvidence{LogURL: row[columns["log_url"]], EntryIndex: entryIndex, NotBefore: notBefore, NotAfter: notAfter}})
-		if len(batch) >= batchSize {
-			if err := flush(); err != nil {
-				return err
+		var sctTime time.Time
+		if hasSCT && strings.TrimSpace(row[sctCol]) != "" {
+			if parsed, parseErr := parseDuckTime(row[sctCol]); parseErr == nil {
+				sctTime = parsed
 			}
 		}
+		cand := model.Candidate{
+			Hostname: row[columns["hostname"]],
+			Origin:   row[columns["origin"]],
+			CtEvidence: &model.CtEvidence{
+				LogURL:       row[columns["log_url"]],
+				EntryIndex:   entryIndex,
+				SCTTimestamp: sctTime,
+				NotBefore:    notBefore,
+				NotAfter:     notAfter,
+			},
+		}
+		uniqueCount++
+		select {
+		case jobs <- cand:
+		case <-pipeCtx.Done():
+			break
+		}
+		if pipeCtx.Err() != nil {
+			break
+		}
 	}
-	return flush()
+
+	close(jobs)
+	workerWG.Wait()
+	close(live)
+	writeDone.Wait()
+
+	if readErr != nil {
+		return uniqueCount, readErr
+	}
+	if writeErr != nil {
+		return uniqueCount, writeErr
+	}
+	if err := ctx.Err(); err != nil {
+		return uniqueCount, err
+	}
+	return uniqueCount, nil
 }
 
 func parseDuckTime(value string) (time.Time, error) {
@@ -548,14 +676,6 @@ func newDuckDBCommand(ctx context.Context, path string, args ...string) *exec.Cm
 
 func sqlQuote(value string) string {
 	return strings.ReplaceAll(value, "'", "''")
-}
-
-func candidateHostnames(candidates []model.Candidate) []string {
-	hostnames := make([]string, len(candidates))
-	for index, candidate := range candidates {
-		hostnames[index] = candidate.Hostname
-	}
-	return hostnames
 }
 
 func writeGitHubOutputs(path string, result zones.Result) error {

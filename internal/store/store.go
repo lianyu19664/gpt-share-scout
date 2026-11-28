@@ -128,6 +128,84 @@ func (s *Store) Close() error {
 // SaveResult records a finished evaluation. VerdictUnknown is never persisted
 // into results; VerdictWAF is persisted unless skipWAF is true. In all cases
 // the hostname is marked scanned and cleared from probe_jobs.
+// SaveResultsBatch persists a batch of evaluation results in a single SQLite
+// transaction using prepared statements to maximize write throughput.
+func (s *Store) SaveResultsBatch(ctx context.Context, items []evaluate.Result, skipWAF bool) error {
+	if len(items) == 0 {
+		return nil
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin save batch tx: %w", err)
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	const upsertResult = `
+INSERT INTO results (hostname, origin, verdict, reason, backend_version, theme, evidence_json, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(hostname) DO UPDATE SET
+	origin = excluded.origin,
+	verdict = excluded.verdict,
+	reason = excluded.reason,
+	backend_version = excluded.backend_version,
+	theme = excluded.theme,
+	evidence_json = excluded.evidence_json,
+	updated_at = excluded.updated_at;`
+
+	stmtRes, err := tx.PrepareContext(ctx, upsertResult)
+	if err != nil {
+		return fmt.Errorf("prepare upsert result: %w", err)
+	}
+	defer func() { _ = stmtRes.Close() }()
+
+	stmtDel, err := tx.PrepareContext(ctx, `DELETE FROM probe_jobs WHERE hostname = ?;`)
+	if err != nil {
+		return fmt.Errorf("prepare delete retry job: %w", err)
+	}
+	defer func() { _ = stmtDel.Close() }()
+
+	stmtProg, err := tx.PrepareContext(ctx, `
+INSERT INTO scan_progress (hostname, completed_at) VALUES (?, ?)
+ON CONFLICT(hostname) DO UPDATE SET completed_at = excluded.completed_at;`)
+	if err != nil {
+		return fmt.Errorf("prepare mark scanned: %w", err)
+	}
+	defer func() { _ = stmtProg.Close() }()
+
+	for _, res := range items {
+		shouldStore := res.Verdict != evaluate.VerdictUnknown && !(skipWAF && res.Verdict == evaluate.VerdictWAF)
+		if shouldStore {
+			evBytes, err := json.Marshal(res.Evidence)
+			if err != nil {
+				return fmt.Errorf("marshal evidence for %s: %w", res.Hostname, err)
+			}
+			if _, err := stmtRes.ExecContext(ctx,
+				res.Hostname, res.Origin, string(res.Verdict), res.Reason,
+				res.Evidence.BackendVersion, res.Evidence.Theme, string(evBytes), now,
+			); err != nil {
+				return fmt.Errorf("upsert result %s: %w", res.Hostname, err)
+			}
+		}
+		if _, err := stmtDel.ExecContext(ctx, res.Hostname); err != nil {
+			return fmt.Errorf("clear retry job %s: %w", res.Hostname, err)
+		}
+		if _, err := stmtProg.ExecContext(ctx, res.Hostname, now); err != nil {
+			return fmt.Errorf("mark scanned %s: %w", res.Hostname, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit save batch (%d rows): %w", len(items), err)
+	}
+	tx = nil
+	return nil
+}
+
 func (s *Store) SaveResult(ctx context.Context, res evaluate.Result, skipWAF bool) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	tx, err := s.db.BeginTx(ctx, nil)

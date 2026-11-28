@@ -151,6 +151,8 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 		attempt  int
 	}
 	jobs := make(chan workItem, pCfg.GlobalConcurrency*2)
+	saveCh := make(chan evaluate.Result, pCfg.GlobalConcurrency*2)
+	var saveWG sync.WaitGroup
 	var wg sync.WaitGroup
 	var errMu sync.Mutex
 	var firstErr error
@@ -208,13 +210,52 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 				recordErr(evalErr)
 				continue
 			}
-			if saveErr := st.SaveResult(ctx, res, cfg.SkipWAFStore); saveErr != nil {
-				recordErr(saveErr)
-			} else if tracker != nil {
-				tracker.RecordResult(res)
-			}
+			saveCh <- res
 		}
 	}
+
+	saveWG.Add(1)
+	go func() {
+		defer saveWG.Done()
+		const maxBatch = 100
+		batch := make([]evaluate.Result, 0, maxBatch)
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		flushBatch := func() {
+			if len(batch) == 0 {
+				return
+			}
+			writeCtx := ctx
+			if writeCtx.Err() != nil {
+				var cancel context.CancelFunc
+				writeCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+			}
+			if saveErr := st.SaveResultsBatch(writeCtx, batch, cfg.SkipWAFStore); saveErr != nil {
+				recordErr(saveErr)
+			} else if tracker != nil {
+				for _, r := range batch {
+					tracker.RecordResult(r)
+				}
+			}
+			batch = batch[:0]
+		}
+		for {
+			select {
+			case r, ok := <-saveCh:
+				if !ok {
+					flushBatch()
+					return
+				}
+				batch = append(batch, r)
+				if len(batch) >= maxBatch {
+					flushBatch()
+				}
+			case <-ticker.C:
+				flushBatch()
+			}
+		}
+	}()
 
 	for i := 0; i < pCfg.GlobalConcurrency; i++ {
 		wg.Add(1)
@@ -234,6 +275,8 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 		if err != nil {
 			close(jobs)
 			wg.Wait()
+			close(saveCh)
+			saveWG.Wait()
 			return fmt.Errorf("read candidate: %w", err)
 		}
 		if !ok {
@@ -272,6 +315,8 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 
 	close(jobs)
 	wg.Wait()
+	close(saveCh)
+	saveWG.Wait()
 	return firstErr
 }
 

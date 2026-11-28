@@ -12,8 +12,10 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"time"
 )
 
 var fileMagic = [4]byte{'Z', 'B', 'F', '1'}
@@ -41,6 +43,7 @@ func HashApex(apex string) uint64 {
 // hashes and a list of covered TLDs. Duplicate hashes are deduplicated
 // automatically before peeling.
 func Build(hashes []uint64, coveredTLDs []string) (*Filter, error) {
+	start := time.Now()
 	covered := make(map[string]struct{}, len(coveredTLDs))
 	for _, tld := range coveredTLDs {
 		norm := strings.ToLower(strings.TrimSpace(tld))
@@ -194,6 +197,16 @@ func Build(hashes []uint64, coveredTLDs []string) (*Filter, error) {
 				f.Fingerprints[h2] = fp ^ f.Fingerprints[h0] ^ f.Fingerprints[h1]
 			}
 		}
+		// Release peeling scratch buffers before returning.
+		t2count = nil
+		t2hash = nil
+		alone = nil
+		reverseOrder = nil
+		reverseH = nil
+		var ms runtime.MemStats
+		runtime.ReadMemStats(&ms)
+		fmt.Fprintf(os.Stderr, "zonefilter: built Binary Fuse16 for %d unique apexes (%d covered TLDs, %d fingerprints, %.1f MiB alloc) in %s\n",
+			size, len(covered), len(f.Fingerprints), float64(ms.Alloc)/(1024*1024), time.Since(start).Round(time.Millisecond))
 		return f, nil
 	}
 	return nil, fmt.Errorf("zonefilter: failed to construct Binary Fuse16 filter after %d attempts for %d keys", maxAttempts, size)
