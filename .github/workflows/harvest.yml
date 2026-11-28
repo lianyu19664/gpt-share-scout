@@ -33,12 +33,27 @@ on:
         required: false
         default: '32'
         type: string
+      dedup_buckets:
+        description: 'Hash buckets for DuckDB deduplication in finalize'
+        required: false
+        default: '16'
+        type: string
+      resume_batch_tag:
+        description: 'Existing batch-* release tag to resume (skips prepare-zones)'
+        required: false
+        default: ''
+        type: string
+      patch_shard_json:
+        description: 'Optional JSON array of specific sub-shards to re-scan when resuming'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
 
 env:
-  BATCH_TAG: batch-${{ github.run_id }}
+  BATCH_TAG: ${{ inputs.resume_batch_tag != '' && inputs.resume_batch_tag || format('batch-{0}', github.run_id) }}
   GH_REPO: ${{ github.repository }}
 
 jobs:
@@ -49,6 +64,7 @@ jobs:
       release_tag: ${{ steps.resolve.outputs.tag }}
     steps:
       - name: Free runner disk space
+        if: inputs.resume_batch_tag == ''
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
       - name: Initialize workspace environment
         run: |
@@ -57,6 +73,7 @@ jobs:
           export PATH="$PWD/.local/bin:$PATH"
           echo "$PWD/.local/bin" >> "$GITHUB_PATH"
       - name: Install DuckDB CLI
+        if: inputs.resume_batch_tag == ''
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
@@ -80,6 +97,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "Using harvester release tag: $tag"
       - name: Download harvester release binary
+        if: inputs.resume_batch_tag == ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -95,12 +113,23 @@ jobs:
           CZDS_USERNAME: ${{ secrets.CZDS_USERNAME }}
           CZDS_PASSWORD: ${{ secrets.CZDS_PASSWORD }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          RESUME_BATCH_TAG: ${{ inputs.resume_batch_tag }}
+          PATCH_SHARD_JSON: ${{ inputs.patch_shard_json }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
           if [[ -z "${ARTIFACT_KEY:-}" ]]; then
             echo "ARTIFACT_KEY secret is required to encrypt staged CZDS zone assets on public repositories" >&2
             exit 1
+          fi
+          if [[ -n "${RESUME_BATCH_TAG:-}" ]]; then
+            if [[ -n "${PATCH_SHARD_JSON:-}" ]]; then
+              echo "shards=${PATCH_SHARD_JSON}" >> "$GITHUB_OUTPUT"
+            else
+              echo "shards=[]" >> "$GITHUB_OUTPUT"
+            fi
+            echo "Resuming batch tag: ${RESUME_BATCH_TAG}"
+            exit 0
           fi
           if [[ -n "${CZDS_TOKEN:-}" ]]; then printf '%s' "$CZDS_TOKEN" > ./czds.token; chmod 600 ./czds.token; fi
           ./harvester prepare-zones \
@@ -119,6 +148,7 @@ jobs:
 
   scan:
     needs: prepare
+    if: needs.prepare.result == 'success' && needs.prepare.outputs.shards != '[]' && needs.prepare.outputs.shards != ''
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -188,7 +218,7 @@ jobs:
 
   finalize:
     needs: [prepare, scan]
-    if: always() && needs.prepare.result == 'success' && (needs.scan.result == 'success' || needs.scan.result == 'failure' || needs.scan.result == 'cancelled')
+    if: always() && needs.prepare.result == 'success' && (needs.scan.result == 'success' || needs.scan.result == 'failure' || needs.scan.result == 'cancelled' || needs.scan.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - name: Free runner disk space
@@ -221,17 +251,19 @@ jobs:
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
           mkdir -p release-assets
-          if gh release view "$BATCH_TAG" --json assets --jq '.assets[].name' | grep -q '^shard_.*[.]jsonl[.]zst[.]enc$'; then
-            gh release download "$BATCH_TAG" --pattern 'shard_*.jsonl.zst.enc' --dir release-assets
-          else
+          mapfile -t enc_assets < <(gh release view "$BATCH_TAG" --json assets --jq '.assets[].name | select(startswith("shard_") and endswith(".jsonl.zst.enc"))')
+          if [[ ${#enc_assets[@]} -eq 0 ]]; then
             echo "No shard_*.jsonl.zst.enc assets found to finalize" >&2
             exit 1
           fi
-          for enc in release-assets/shard_*.jsonl.zst.enc; do
-            [[ -e "$enc" ]] || continue
-            plain="${enc%.enc}"
-            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$enc" -out "$plain"
+          echo "Downloading and decrypting ${#enc_assets[@]} shard assets sequentially..."
+          for asset in "${enc_assets[@]}"; do
+            gh release download "$BATCH_TAG" --pattern "$asset" --dir release-assets
+            plain="release-assets/${asset%.enc}"
+            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "release-assets/$asset" -out "$plain"
+            rm -f "release-assets/$asset"
           done
+          df -h .
       - name: Finalize DNS harvest and publish encrypted result
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -239,17 +271,19 @@ jobs:
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
-          out="harvest_${{ github.run_id }}.jsonl.zst"
+          batch_id="${BATCH_TAG#batch-}"
+          out="harvest_${batch_id}.jsonl.zst"
           ./harvester finalize \
-            --run-id "${{ github.run_id }}" \
+            --run-id "$batch_id" \
             --shards-dir release-assets \
+            --dedup-buckets "${{ inputs.dedup_buckets || '16' }}" \
             --out "$out"
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$out" -out "${out}.enc"
           rm -f "$out"
           gh release upload "$BATCH_TAG" "${out}.enc" --clobber
           gh release delete-asset "$BATCH_TAG" zones.parquet.enc --yes || true
-          for asset in release-assets/shard_*.jsonl.zst.enc; do
-            [[ -e "$asset" ]] || continue
-            gh release delete-asset "$BATCH_TAG" "$(basename "$asset")" --yes || true
+          mapfile -t enc_assets < <(gh release view "$BATCH_TAG" --json assets --jq '.assets[].name | select(startswith("shard_") and endswith(".jsonl.zst.enc"))')
+          for asset in "${enc_assets[@]}"; do
+            gh release delete-asset "$BATCH_TAG" "$asset" --yes || true
           done
           gh release edit "$BATCH_TAG" --prerelease=false

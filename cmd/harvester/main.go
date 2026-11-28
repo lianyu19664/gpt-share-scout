@@ -27,6 +27,7 @@ var sqlTemplates embed.FS
 
 const (
 	defaultTilesPerShard = 250000
+	defaultDedupBuckets  = 16
 	maxMatrixShards      = 240
 )
 
@@ -240,6 +241,7 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 	out := flags.String("out", "", "final JSONL Zstandard path")
 	dnsServers := flags.String("dns-servers", "", "comma-separated DNS servers")
 	dnsConcurrency := flags.Int("dns-concurrency", 512, "maximum concurrent DNS probes")
+	dedupBuckets := flags.Int("dedup-buckets", defaultDedupBuckets, "hash buckets for memory-bounded DuckDB deduplication")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -254,6 +256,9 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 	}
 	if *dnsConcurrency < 1 {
 		return fmt.Errorf("finalize --dns-concurrency must be positive")
+	}
+	if *dedupBuckets < 1 {
+		*dedupBuckets = 1
 	}
 	paths, err := filepath.Glob(filepath.Join(*shardsDir, "shard_*.jsonl.zst"))
 	if err != nil {
@@ -278,56 +283,53 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 		}
 		return nil
 	}
-	joinedPath, err := deduplicateCandidates(ctx, *shardsDir)
+	hasCandidates, err := shardsHaveCandidates(ctx, *shardsDir)
 	if err != nil {
 		closeErr := writer.Close()
-		return fmt.Errorf("deduplicate candidates: %w", errors.Join(err, closeErr))
+		return fmt.Errorf("inspect shard candidates: %w", errors.Join(err, closeErr))
 	}
-	defer func() {
-		if removeErr := os.Remove(joinedPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+	if !hasCandidates {
+		if err := writer.Close(); err != nil {
+			return fmt.Errorf("close empty final output: %w", err)
+		}
+		return nil
+	}
+	for bucket := 0; bucket < *dedupBuckets; bucket++ {
+		joinedPath, err := deduplicateCandidatesBucket(ctx, *shardsDir, bucket, *dedupBuckets)
+		if err != nil {
+			closeErr := writer.Close()
+			return fmt.Errorf("deduplicate candidates (bucket %d/%d): %w", bucket+1, *dedupBuckets, errors.Join(err, closeErr))
+		}
+		streamErr := streamFinalizeCandidates(ctx, prober, writer, joinedPath, *dnsConcurrency)
+		removeErr := os.Remove(joinedPath)
+		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			retErr = errors.Join(retErr, fmt.Errorf("remove temporary deduplicated candidates: %w", removeErr))
 		}
-	}()
-	if err := streamFinalizeCandidates(ctx, prober, writer, joinedPath, *dnsConcurrency); err != nil {
-		closeErr := writer.Close()
-		return fmt.Errorf("finalize candidates: %w", errors.Join(err, closeErr))
+		if streamErr != nil {
+			closeErr := writer.Close()
+			return fmt.Errorf("finalize candidates (bucket %d/%d): %w", bucket+1, *dedupBuckets, errors.Join(streamErr, closeErr))
+		}
 	}
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("close final output: %w", err)
 	}
-	return nil
+	return retErr
 }
 
-func deduplicateCandidates(ctx context.Context, shardsDir string) (string, error) {
+func deduplicateCandidatesBucket(ctx context.Context, shardsDir string, bucket, buckets int) (string, error) {
 	template, err := sqlTemplates.ReadFile("sql/finalize.sql")
 	if err != nil {
 		return "", fmt.Errorf("read embedded finalize SQL: %w", err)
 	}
 	glob := filepath.Join(shardsDir, "shard_*.jsonl.zst")
-	hasCandidates, err := shardsHaveCandidates(ctx, shardsDir)
-	if err != nil {
-		return "", err
-	}
-	if !hasCandidates {
-		joinedFile, err := os.CreateTemp(os.TempDir(), "gpt-share-scout-finalize-*.csv")
-		if err != nil {
-			return "", fmt.Errorf("create empty deduplicated candidates: %w", err)
-		}
-		joinedPath := joinedFile.Name()
-		if _, err := joinedFile.WriteString("hostname,origin,log_url,entry_index,not_before,not_after\n"); err != nil {
-			closeErr := joinedFile.Close()
-			removeErr := os.Remove(joinedPath)
-			return "", errors.Join(fmt.Errorf("write empty deduplicated candidates: %w", err), closeErr, removeErr)
-		}
-		if err := joinedFile.Close(); err != nil {
-			removeErr := os.Remove(joinedPath)
-			return "", errors.Join(fmt.Errorf("close empty deduplicated candidates: %w", err), removeErr)
-		}
-		return joinedPath, nil
+	bucketFilter := ""
+	if buckets > 1 {
+		bucketFilter = fmt.Sprintf("WHERE (hash(hostname) %% %d) = %d", buckets, bucket)
 	}
 	sql := strings.ReplaceAll(string(template), "__SHARDS_GLOB__", sqlQuote(glob))
+	sql = strings.ReplaceAll(sql, "__BUCKET_FILTER__", bucketFilter)
 	sql = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(sql), ";"))
-	joinedFile, err := os.CreateTemp(os.TempDir(), "gpt-share-scout-finalize-*.csv")
+	joinedFile, err := os.CreateTemp(os.TempDir(), fmt.Sprintf("gpt-share-scout-finalize-b%02d-*.csv", bucket))
 	if err != nil {
 		return "", fmt.Errorf("create temporary deduplicated candidates: %w", err)
 	}
@@ -336,9 +338,9 @@ func deduplicateCandidates(ctx context.Context, shardsDir string) (string, error
 		removeErr := os.Remove(joinedPath)
 		return "", errors.Join(fmt.Errorf("close temporary deduplicated candidates: %w", err), removeErr)
 	}
-	commandCtx, cancel := context.WithTimeout(ctx, 45*time.Minute)
+	commandCtx, cancel := context.WithTimeout(ctx, 25*time.Minute)
 	defer cancel()
-	copySQL := "COPY (" + sql + ") TO '" + sqlQuote(joinedPath) + "' (FORMAT CSV, HEADER TRUE);"
+	copySQL := "SET preserve_insertion_order=false; SET threads=2; SET memory_limit='10GB'; COPY (" + sql + ") TO '" + sqlQuote(joinedPath) + "' (FORMAT CSV, HEADER TRUE);"
 	cmd := newDuckDBCommand(commandCtx, "duckdb", "-c", copySQL)
 	output, err := cmd.CombinedOutput()
 	if err != nil {

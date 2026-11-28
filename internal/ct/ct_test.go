@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/binary"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -253,4 +254,21 @@ func TestCertificateNamePruning(t *testing.T) {
 // requiring key generation for this normalization test.
 func fakeCertificate(names ...string) *x509.Certificate {
 	return &x509.Certificate{DNSNames: names}
+}
+
+func TestIsRetryableErrHTTP2(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, msg := range []string{
+		"http2: client connection force closed via ClientConn.Close",
+		"net/http: timeout awaiting response headers",
+		"read tcp: connection reset by peer",
+	} {
+		if !isRetryableErr(ctx, errors.New(msg)) {
+			t.Fatalf("expected error %q to be retryable", msg)
+		}
+	}
+	if isRetryableErr(ctx, context.Canceled) {
+		t.Fatal("context.Canceled should not be retryable")
+	}
 }

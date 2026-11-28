@@ -707,7 +707,10 @@ func isRetryableErr(ctx context.Context, err error) bool {
 		"eof",
 		"tls handshake",
 		"temporary",
-		"http2: client connection lost",
+		"http2:",
+		"force closed",
+		"goaway",
+		"use of closed network connection",
 		"stream error",
 	} {
 		if strings.Contains(msg, needle) {
