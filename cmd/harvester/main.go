@@ -22,7 +22,7 @@ import (
 	"gpt-share-scout/internal/zones"
 )
 
-//go:embed sql/finalize.sql
+//go:embed sql/finalize.sql sql/finalize_parquet.sql
 var sqlTemplates embed.FS
 
 const (
@@ -73,6 +73,9 @@ func runPrepareZones(ctx context.Context, args []string) error {
 	maxLines := flags.Int("max-lines-per-zone", 0, "maximum lines per zone, or zero for unlimited")
 	tilesPerShard := flags.Uint64("tiles-per-shard", defaultTilesPerShard, "maximum CT tiles per matrix sub-shard, or zero to disable splitting")
 	maxTiles := flags.Int("max-tiles", 0, "maximum CT tiles per log when planning sub-shards, or zero for unlimited")
+	stateIn := flags.String("state-in", "", "optional prior CT watermark state JSON path for incremental scans")
+	stateOut := flags.String("state-out", "", "optional output path for the next CT watermark state JSON")
+	fullRescan := flags.Bool("full-rescan", false, "ignore prior watermark state and scan full lookback window")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -81,6 +84,14 @@ func runPrepareZones(ctx context.Context, args []string) error {
 	}
 	if *maxZones < 0 || *maxLines < 0 || *maxTiles < 0 {
 		return fmt.Errorf("prepare-zones bounds must be non-negative")
+	}
+	var prevState ct.WatermarkState
+	if !*fullRescan && strings.TrimSpace(*stateIn) != "" {
+		var err error
+		prevState, err = ct.LoadWatermarkState(*stateIn)
+		if err != nil {
+			return fmt.Errorf("load watermark state: %w", err)
+		}
 	}
 	configuredZones := splitComma(*zoneURLs)
 	rootURL, psl := *rootZoneURL, *pslURL
@@ -99,13 +110,16 @@ func runPrepareZones(ctx context.Context, args []string) error {
 		return fmt.Errorf("prepare zones: %w", err)
 	}
 	if len(result.Shards) > 0 && *tilesPerShard > 0 {
-		planned := expandShardMatrix(ctx, result.Shards, *tilesPerShard, *maxTiles)
-		if len(planned) > 0 {
-			matrixJSON, err := json.Marshal(planned)
-			if err != nil {
-				return fmt.Errorf("encode planned shard matrix: %w", err)
+		planned, nextState := expandShardMatrix(ctx, result.Shards, *tilesPerShard, *maxTiles, prevState)
+		matrixJSON, err := json.Marshal(planned)
+		if err != nil {
+			return fmt.Errorf("encode planned shard matrix: %w", err)
+		}
+		result.MatrixJSON = matrixJSON
+		if strings.TrimSpace(*stateOut) != "" {
+			if err := ct.SaveWatermarkState(*stateOut, nextState); err != nil {
+				return fmt.Errorf("save next watermark state: %w", err)
 			}
-			result.MatrixJSON = matrixJSON
 		}
 	}
 	if *runID != "" {
@@ -121,7 +135,7 @@ func runPrepareZones(ctx context.Context, args []string) error {
 	return nil
 }
 
-func expandShardMatrix(ctx context.Context, shards []zones.Shard, tilesPerShard uint64, maxTiles int) []ct.PlannedShard {
+func expandShardMatrix(ctx context.Context, shards []zones.Shard, tilesPerShard uint64, maxTiles int, prevState ct.WatermarkState) ([]ct.PlannedShard, ct.WatermarkState) {
 	type shardBounds struct {
 		shard     ct.Shard
 		treeSize  uint64
@@ -129,6 +143,16 @@ func expandShardMatrix(ctx context.Context, shards []zones.Shard, tilesPerShard 
 		endTile   uint64
 		planned   bool
 	}
+	now := time.Now().UTC()
+	nextState := ct.WatermarkState{
+		Version:   1,
+		UpdatedAt: now,
+		Logs:      make(map[string]ct.LogWatermark, len(shards)),
+	}
+	for k, v := range prevState.Logs {
+		nextState.Logs[k] = v
+	}
+
 	bounds := make([]shardBounds, 0, len(shards))
 	for _, s := range shards {
 		ctShard := ct.Shard{
@@ -138,7 +162,13 @@ func expandShardMatrix(ctx context.Context, shards []zones.Shard, tilesPerShard 
 			Provider:      s.Provider,
 			LetsEncrypt:   isLetsEncryptShard(s.Name, s.MonitoringURL),
 		}
-		parts, err := ct.PlanShardRanges(ctx, ct.Config{MaxTiles: maxTiles}, ctShard, 0)
+		planCfg := ct.Config{MaxTiles: maxTiles}
+		normURL := strings.TrimRight(strings.TrimSpace(s.MonitoringURL), "/")
+		if prev, ok := prevState.Logs[normURL]; ok && prev.TreeSize > 0 {
+			planCfg.HasMinStart = true
+			planCfg.MinStartTile = ct.NextStartTile(prev)
+		}
+		parts, err := ct.PlanShardRanges(ctx, planCfg, ctShard, 0)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: plan ranges for shard %q failed (%v); falling back to single shard\n", s.Name, err)
 			bounds = append(bounds, shardBounds{shard: ctShard})
@@ -147,11 +177,26 @@ func expandShardMatrix(ctx context.Context, shards []zones.Shard, tilesPerShard 
 		if len(parts) == 0 {
 			continue
 		}
+		p := parts[0]
+		// If bounded by maxTiles, advance watermark conservatively to endTile's full tile boundary.
+		wmTreeSize := p.TreeSize
+		if maxTiles > 0 {
+			candidateSize := (p.EndTile + 1) * 256
+			if candidateSize < wmTreeSize {
+				wmTreeSize = candidateSize
+			}
+		}
+		nextState.Logs[normURL] = ct.LogWatermark{
+			MonitoringURL: normURL,
+			TreeSize:      wmTreeSize,
+			LastTile:      p.EndTile,
+			UpdatedAt:     now,
+		}
 		bounds = append(bounds, shardBounds{
 			shard:     ctShard,
-			treeSize:  parts[0].TreeSize,
-			startTile: parts[0].StartTile,
-			endTile:   parts[0].EndTile,
+			treeSize:  p.TreeSize,
+			startTile: p.StartTile,
+			endTile:   p.EndTile,
 			planned:   true,
 		})
 	}
@@ -171,7 +216,7 @@ func expandShardMatrix(ctx context.Context, shards []zones.Shard, tilesPerShard 
 			planned = append(planned, ct.SplitTileRange(b.shard, b.treeSize, b.startTile, b.endTile, step)...)
 		}
 		if len(planned) <= maxMatrixShards || step == 0 {
-			return planned
+			return planned, nextState
 		}
 		step *= 2
 	}
@@ -189,7 +234,7 @@ func runScanShard(ctx context.Context, args []string) error {
 	startTile := flags.Uint64("start-tile", 0, "inclusive start CT tile index for sub-shard range")
 	endTile := flags.Uint64("end-tile", 0, "inclusive end CT tile index for sub-shard range")
 	treeSize := flags.Uint64("tree-size", 0, "pinned CT checkpoint tree size for sub-shard range")
-	out := flags.String("out", "", "output JSONL Zstandard path")
+	out := flags.String("out", "", "output path (.parquet or .jsonl.zst)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -203,7 +248,7 @@ func runScanShard(ctx context.Context, args []string) error {
 		return fmt.Errorf("scan-shard --max-tiles must be non-negative")
 	}
 	if *out == "" {
-		*out = "shard_" + safeName(*shardName) + ".jsonl.zst"
+		*out = "shard_" + safeName(*shardName) + ".parquet"
 	}
 	hasRange := *treeSize > 0
 	if hasRange && *startTile > *endTile {
@@ -237,7 +282,7 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 	flags := flag.NewFlagSet("finalize", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	runID := flags.String("run-id", "", "harvest run identifier")
-	shardsDir := flags.String("shards-dir", ".", "directory containing shard_*.jsonl.zst")
+	shardsDir := flags.String("shards-dir", ".", "directory containing shard_*.parquet or shard_*.jsonl.zst")
 	out := flags.String("out", "", "final JSONL Zstandard path")
 	dnsServers := flags.String("dns-servers", "", "comma-separated DNS servers")
 	dnsConcurrency := flags.Int("dns-concurrency", 512, "maximum concurrent DNS probes")
@@ -260,10 +305,15 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 	if *dedupBuckets < 1 {
 		*dedupBuckets = 1
 	}
-	paths, err := filepath.Glob(filepath.Join(*shardsDir, "shard_*.jsonl.zst"))
+	parquetPaths, err := filepath.Glob(filepath.Join(*shardsDir, "shard_*.parquet"))
 	if err != nil {
-		return fmt.Errorf("find shard outputs: %w", err)
+		return fmt.Errorf("find parquet shard outputs: %w", err)
 	}
+	jsonlPaths, err := filepath.Glob(filepath.Join(*shardsDir, "shard_*.jsonl.zst"))
+	if err != nil {
+		return fmt.Errorf("find jsonl shard outputs: %w", err)
+	}
+	useParquet := len(parquetPaths) > 0
 	config := dns.DefaultConfig()
 	if *dnsServers != "" {
 		config.Servers = splitComma(*dnsServers)
@@ -277,25 +327,27 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("open final output: %w", err)
 	}
-	if len(paths) == 0 {
+	if !useParquet && len(jsonlPaths) == 0 {
 		if err := writer.Close(); err != nil {
 			return fmt.Errorf("close empty final output: %w", err)
 		}
 		return nil
 	}
-	hasCandidates, err := shardsHaveCandidates(ctx, *shardsDir)
-	if err != nil {
-		closeErr := writer.Close()
-		return fmt.Errorf("inspect shard candidates: %w", errors.Join(err, closeErr))
-	}
-	if !hasCandidates {
-		if err := writer.Close(); err != nil {
-			return fmt.Errorf("close empty final output: %w", err)
+	if !useParquet {
+		hasCandidates, err := shardsHaveCandidates(ctx, *shardsDir)
+		if err != nil {
+			closeErr := writer.Close()
+			return fmt.Errorf("inspect shard candidates: %w", errors.Join(err, closeErr))
 		}
-		return nil
+		if !hasCandidates {
+			if err := writer.Close(); err != nil {
+				return fmt.Errorf("close empty final output: %w", err)
+			}
+			return nil
+		}
 	}
 	for bucket := 0; bucket < *dedupBuckets; bucket++ {
-		joinedPath, err := deduplicateCandidatesBucket(ctx, *shardsDir, bucket, *dedupBuckets)
+		joinedPath, err := deduplicateCandidatesBucket(ctx, *shardsDir, useParquet, bucket, *dedupBuckets)
 		if err != nil {
 			closeErr := writer.Close()
 			return fmt.Errorf("deduplicate candidates (bucket %d/%d): %w", bucket+1, *dedupBuckets, errors.Join(err, closeErr))
@@ -316,12 +368,17 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 	return retErr
 }
 
-func deduplicateCandidatesBucket(ctx context.Context, shardsDir string, bucket, buckets int) (string, error) {
-	template, err := sqlTemplates.ReadFile("sql/finalize.sql")
-	if err != nil {
-		return "", fmt.Errorf("read embedded finalize SQL: %w", err)
-	}
+func deduplicateCandidatesBucket(ctx context.Context, shardsDir string, useParquet bool, bucket, buckets int) (string, error) {
+	templateName := "sql/finalize.sql"
 	glob := filepath.Join(shardsDir, "shard_*.jsonl.zst")
+	if useParquet {
+		templateName = "sql/finalize_parquet.sql"
+		glob = filepath.Join(shardsDir, "shard_*.parquet")
+	}
+	template, err := sqlTemplates.ReadFile(templateName)
+	if err != nil {
+		return "", fmt.Errorf("read embedded finalize SQL %q: %w", templateName, err)
+	}
 	bucketFilter := ""
 	if buckets > 1 {
 		bucketFilter = fmt.Sprintf("WHERE (hash(hostname) %% %d) = %d", buckets, bucket)
@@ -454,7 +511,7 @@ func streamFinalizeCandidates(ctx context.Context, prober *dns.Prober, writer *m
 }
 
 func parseDuckTime(value string) (time.Time, error) {
-	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05Z07", "2006-01-02 15:04:05-07"} {
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05Z07", "2006-01-02 15:04:05-07", "2006-01-02 15:04:05"} {
 		if parsed, err := time.Parse(layout, value); err == nil {
 			return parsed, nil
 		}

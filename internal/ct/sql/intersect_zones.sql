@@ -54,4 +54,3 @@ SELECT
 FROM ranked
 WHERE (tld_covered AND apex_covered)
    OR (NOT tld_covered AND uncovered_rank <= 20)
-ORDER BY ranked.seq

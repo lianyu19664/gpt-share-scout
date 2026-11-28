@@ -8,6 +8,11 @@ on:
         required: false
         default: ''
         type: string
+      full_rescan:
+        description: 'Ignore incremental CT watermark and run full lookback window'
+        required: false
+        default: false
+        type: boolean
       max_zones:
         description: 'Maximum CZDS zones to stream (0 = unlimited)'
         required: false
@@ -54,6 +59,7 @@ permissions:
 
 env:
   BATCH_TAG: ${{ inputs.resume_batch_tag != '' && inputs.resume_batch_tag || format('batch-{0}', github.run_id) }}
+  STATE_TAG: state-latest
   GH_REPO: ${{ github.repository }}
 
 jobs:
@@ -115,6 +121,7 @@ jobs:
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
           RESUME_BATCH_TAG: ${{ inputs.resume_batch_tag }}
           PATCH_SHARD_JSON: ${{ inputs.patch_shard_json }}
+          FULL_RESCAN: ${{ inputs.full_rescan }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
@@ -131,6 +138,20 @@ jobs:
             echo "Resuming batch tag: ${RESUME_BATCH_TAG}"
             exit 0
           fi
+          state_args=()
+          if [[ "${FULL_RESCAN}" == "true" ]]; then
+            state_args+=(--full-rescan)
+          else
+            if gh release download "$STATE_TAG" --pattern state.json.enc --dir . 2>/dev/null; then
+              openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in state.json.enc -out state.json
+              rm -f state.json.enc
+              state_args+=(--state-in state.json)
+              echo "Loaded incremental CT watermark from ${STATE_TAG}"
+            else
+              echo "No prior watermark found in ${STATE_TAG}; running full lookback window"
+            fi
+          fi
+          state_args+=(--state-out next_state.json)
           if [[ -n "${CZDS_TOKEN:-}" ]]; then printf '%s' "$CZDS_TOKEN" > ./czds.token; chmod 600 ./czds.token; fi
           ./harvester prepare-zones \
             --run-id "${{ github.run_id }}" \
@@ -140,11 +161,23 @@ jobs:
             --max-zones "${{ inputs.max_zones || '0' }}" \
             --max-lines-per-zone "${{ inputs.max_lines_per_zone || '0' }}" \
             --tiles-per-shard "${{ inputs.tiles_per_shard || '250000' }}" \
-            --max-tiles "${{ inputs.max_tiles || '0' }}"
+            --max-tiles "${{ inputs.max_tiles || '0' }}" \
+            "${state_args[@]}"
+          shards_line="$(grep '^shards=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)"
+          if [[ "$shards_line" == "[]" || -z "$shards_line" ]]; then
+            echo "No new CT tiles since last watermark; skipping staging upload."
+            rm -f zones.parquet state.json next_state.json
+            exit 0
+          fi
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in zones.parquet -out zones.parquet.enc
           rm -f zones.parquet
           gh release view "$BATCH_TAG" >/dev/null 2>&1 || gh release create "$BATCH_TAG" --prerelease --title "$BATCH_TAG" --notes "Encrypted harvest staging assets for run ${{ github.run_id }}"
           gh release upload "$BATCH_TAG" zones.parquet.enc --clobber
+          if [[ -f next_state.json ]]; then
+            openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in next_state.json -out next_state.json.enc
+            rm -f next_state.json state.json
+            gh release upload "$BATCH_TAG" next_state.json.enc --clobber
+          fi
 
   scan:
     needs: prepare
@@ -188,14 +221,14 @@ jobs:
           gh release download "$BATCH_TAG" --pattern zones.parquet.enc --dir .
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in zones.parquet.enc -out zones.parquet
           rm -f zones.parquet.enc
-      - name: Scan CT sub-shard and stage encrypted asset
+      - name: Scan CT sub-shard and stage encrypted Parquet asset
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
-          out="shard_${{ matrix.shard.name }}.jsonl.zst"
+          out="shard_${{ matrix.shard.name }}.parquet"
           ./harvester scan-shard \
             --run-id "${{ github.run_id }}" \
             --shard-name "${{ matrix.shard.name }}" \
@@ -218,7 +251,7 @@ jobs:
 
   finalize:
     needs: [prepare, scan]
-    if: always() && needs.prepare.result == 'success' && (needs.scan.result == 'success' || needs.scan.result == 'failure' || needs.scan.result == 'cancelled' || needs.scan.result == 'skipped')
+    if: always() && needs.prepare.result == 'success' && (needs.prepare.outputs.shards != '[]' || inputs.resume_batch_tag != '') && (needs.scan.result == 'success' || needs.scan.result == 'failure' || needs.scan.result == 'cancelled' || needs.scan.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - name: Free runner disk space
@@ -251,9 +284,9 @@ jobs:
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
           mkdir -p release-assets
-          mapfile -t enc_assets < <(gh release view "$BATCH_TAG" --json assets --jq '.assets[].name | select(startswith("shard_") and endswith(".jsonl.zst.enc"))')
+          mapfile -t enc_assets < <(gh release view "$BATCH_TAG" --json assets --jq '.assets[].name | select(startswith("shard_") and (endswith(".parquet.enc") or endswith(".jsonl.zst.enc")))')
           if [[ ${#enc_assets[@]} -eq 0 ]]; then
-            echo "No shard_*.jsonl.zst.enc assets found to finalize" >&2
+            echo "No staged shard assets found to finalize" >&2
             exit 1
           fi
           echo "Downloading and decrypting ${#enc_assets[@]} shard assets sequentially..."
@@ -264,10 +297,11 @@ jobs:
             rm -f "release-assets/$asset"
           done
           df -h .
-      - name: Finalize DNS harvest and publish encrypted result
+      - name: Finalize DNS harvest, commit watermark, and publish encrypted result
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          SCAN_RESULT: ${{ needs.scan.result }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
@@ -281,8 +315,16 @@ jobs:
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$out" -out "${out}.enc"
           rm -f "$out"
           gh release upload "$BATCH_TAG" "${out}.enc" --clobber
+          if [[ "${SCAN_RESULT}" == "success" ]] && gh release download "$BATCH_TAG" --pattern next_state.json.enc --dir . 2>/dev/null; then
+            gh release view "$STATE_TAG" >/dev/null 2>&1 || gh release create "$STATE_TAG" --prerelease --title "$STATE_TAG" --notes "Encrypted incremental CT scan watermark state"
+            mv next_state.json.enc state.json.enc
+            gh release upload "$STATE_TAG" state.json.enc --clobber
+            rm -f state.json.enc
+            echo "Atomically promoted watermark to ${STATE_TAG}"
+          fi
           gh release delete-asset "$BATCH_TAG" zones.parquet.enc --yes || true
-          mapfile -t enc_assets < <(gh release view "$BATCH_TAG" --json assets --jq '.assets[].name | select(startswith("shard_") and endswith(".jsonl.zst.enc"))')
+          gh release delete-asset "$BATCH_TAG" next_state.json.enc --yes || true
+          mapfile -t enc_assets < <(gh release view "$BATCH_TAG" --json assets --jq '.assets[].name | select(startswith("shard_") and (endswith(".parquet.enc") or endswith(".jsonl.zst.enc")))')
           for asset in "${enc_assets[@]}"; do
             gh release delete-asset "$BATCH_TAG" "$asset" --yes || true
           done

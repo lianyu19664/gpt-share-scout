@@ -34,11 +34,12 @@ import (
 var sqlTemplates embed.FS
 
 const (
-	defaultTimeout       = 30 * time.Second
-	defaultTileWorkers   = 32
-	maxTileResponseBytes = 64 << 20
-	tileWidth            = 256
-	poisonOID            = "1.3.6.1.4.1.11129.2.4.3"
+	defaultTimeout        = 30 * time.Second
+	defaultTileWorkers    = 32
+	maxTileResponseBytes  = 64 << 20
+	maxInMemSeenHostnames = 4_000_000
+	tileWidth             = 256
+	poisonOID             = "1.3.6.1.4.1.11129.2.4.3"
 )
 
 var parkedSuffixes = []string{
@@ -71,6 +72,8 @@ type Config struct {
 	EndTile           uint64
 	TreeSize          uint64
 	HasRange          bool
+	MinStartTile      uint64
+	HasMinStart       bool
 	DisableDuckDB     bool
 	CoveredSuffixes   map[string]bool
 	UncoveredSuffixes map[string]bool
@@ -94,6 +97,87 @@ type PlannedShard struct {
 	StartTile     uint64 `json:"start_tile"`
 	EndTile       uint64 `json:"end_tile"`
 	TreeSize      uint64 `json:"tree_size"`
+}
+
+// LogWatermark tracks the highest scanned tree size and tile for a CT log.
+type LogWatermark struct {
+	MonitoringURL string    `json:"monitoring_url"`
+	TreeSize      uint64    `json:"tree_size"`
+	LastTile      uint64    `json:"last_tile"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// WatermarkState persists incremental CT scan cursors across harvest runs.
+type WatermarkState struct {
+	Version   int                     `json:"version"`
+	UpdatedAt time.Time               `json:"updated_at"`
+	Logs      map[string]LogWatermark `json:"logs"`
+}
+
+// LoadWatermarkState reads a watermark state JSON file, returning an empty
+// initialized state if the file does not exist.
+func LoadWatermarkState(path string) (WatermarkState, error) {
+	state := WatermarkState{Version: 1, Logs: make(map[string]LogWatermark)}
+	if strings.TrimSpace(path) == "" {
+		return state, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return state, nil
+		}
+		return WatermarkState{}, fmt.Errorf("read watermark state %q: %w", path, err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return state, nil
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return WatermarkState{}, fmt.Errorf("decode watermark state %q: %w", path, err)
+	}
+	if state.Logs == nil {
+		state.Logs = make(map[string]LogWatermark)
+	}
+	if state.Version == 0 {
+		state.Version = 1
+	}
+	return state, nil
+}
+
+// SaveWatermarkState writes a watermark state JSON file atomically.
+func SaveWatermarkState(path string, state WatermarkState) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	if state.Version == 0 {
+		state.Version = 1
+	}
+	if state.Logs == nil {
+		state.Logs = make(map[string]LogWatermark)
+	}
+	if state.UpdatedAt.IsZero() {
+		state.UpdatedAt = time.Now().UTC()
+	}
+	data, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode watermark state: %w", err)
+	}
+	if err := os.WriteFile(path, append(data, '\n'), 0o600); err != nil {
+		return fmt.Errorf("write watermark state %q: %w", path, err)
+	}
+	return nil
+}
+
+// NextStartTile computes the inclusive starting tile for an incremental scan
+// from a prior watermark. If the prior last tile was partial (TreeSize%256 != 0),
+// it re-scans that trailing tile so newly appended certificates are not missed.
+func NextStartTile(prev LogWatermark) uint64 {
+	if prev.TreeSize == 0 {
+		return 0
+	}
+	if prev.TreeSize%tileWidth != 0 {
+		return prev.LastTile
+	}
+	return prev.LastTile + 1
 }
 
 // Checkpoint is a parsed static CT checkpoint.
@@ -141,12 +225,21 @@ func PlanShardRanges(ctx context.Context, cfg Config, shard Shard, tilesPerShard
 		days = 90 * 24 * time.Hour
 	}
 	lastTile := (checkpoint.TreeSize - 1) / tileWidth
-	firstTile, found, err := findFirstTile(ctx, client, shard.MonitoringURL, lastTile, lastTile, checkpoint.TreeSize, now.Add(-days))
-	if err != nil {
-		return nil, fmt.Errorf("plan shard ranges find first tile: %w", err)
-	}
-	if !found {
-		return nil, nil
+	var firstTile uint64
+	if cfg.HasMinStart {
+		if cfg.MinStartTile > lastTile {
+			return nil, nil
+		}
+		firstTile = cfg.MinStartTile
+	} else {
+		var found bool
+		firstTile, found, err = findFirstTile(ctx, client, shard.MonitoringURL, lastTile, lastTile, checkpoint.TreeSize, now.Add(-days))
+		if err != nil {
+			return nil, fmt.Errorf("plan shard ranges find first tile: %w", err)
+		}
+		if !found {
+			return nil, nil
+		}
 	}
 	endTile := lastTile
 	if cfg.MaxTiles > 0 {
@@ -249,6 +342,12 @@ func ProcessShard(ctx context.Context, cfg Config, shard Shard, outPath string) 
 		}
 		return nil
 	}
+	if strings.HasSuffix(strings.ToLower(outPath), ".parquet") {
+		if err := intersectCandidatesToParquet(ctx, cfg, candidatePath, outPath); err != nil {
+			return fmt.Errorf("process shard zone intersection parquet: %w (candidate path %s)", err, candidatePath)
+		}
+		return nil
+	}
 	joinedPath, err := intersectCandidates(ctx, cfg, candidatePath)
 	if err != nil {
 		return fmt.Errorf("process shard zone intersection: %w (candidate path %s)", err, candidatePath)
@@ -303,6 +402,20 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 	logURL := firstNonEmpty(shard.LogURL, shard.MonitoringURL)
 	var seq atomic.Uint64
 	var writeMu sync.Mutex
+	var seenMu sync.Mutex
+	seenHosts := make(map[string]struct{}, 65536)
+	markSeen := func(hostname string) bool {
+		seenMu.Lock()
+		if _, ok := seenHosts[hostname]; ok {
+			seenMu.Unlock()
+			return true
+		}
+		if len(seenHosts) < maxInMemSeenHostnames {
+			seenHosts[hostname] = struct{}{}
+		}
+		seenMu.Unlock()
+		return false
+	}
 
 	flushBuf := func(buf *bytes.Buffer) error {
 		if buf.Len() == 0 {
@@ -331,6 +444,9 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 				continue
 			}
 			if isCloudSuffix(hostname) || isCloudSuffix(apex) || isParkedDomain(hostname) || isParkedDomain(apex) {
+				continue
+			}
+			if markSeen(hostname) {
 				continue
 			}
 			entrySeq := seq.Add(1) - 1
@@ -514,6 +630,43 @@ func tileHasTimestamp(entries []TileEntry, cutoff time.Time) bool {
 		}
 	}
 	return false
+}
+
+func intersectCandidatesToParquet(ctx context.Context, cfg Config, candidatePath, outPath string) error {
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create parquet output directory: %w", err)
+	}
+	duckdb := cfg.DuckDBPath
+	if duckdb == "" {
+		duckdb = "duckdb"
+	}
+	info, err := os.Stat(candidatePath)
+	if err != nil {
+		return fmt.Errorf("stat candidate stream: %w", err)
+	}
+	commandCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	var copySQL string
+	if info.Size() == 0 {
+		copySQL = "COPY (SELECT ''::VARCHAR AS hostname, ''::VARCHAR AS origin, ''::VARCHAR AS log_url, 0::UBIGINT AS entry_index, TIMESTAMP '1970-01-01 00:00:00' AS not_before, TIMESTAMP '1970-01-01 00:00:00' AS not_after WHERE FALSE) TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD);"
+	} else {
+		template, err := sqlTemplates.ReadFile("sql/intersect_zones.sql")
+		if err != nil {
+			return fmt.Errorf("read embedded intersection SQL: %w", err)
+		}
+		sql := strings.ReplaceAll(string(template), "__CANDIDATE_PATH__", sqlQuote(candidatePath))
+		sql = strings.ReplaceAll(sql, "__PARQUET_PATH__", sqlQuote(cfg.ZonesParquet))
+		copySQL = "SET preserve_insertion_order=false; SET threads=2; SET memory_limit='8GB'; COPY (" + sql + ") TO '" + sqlQuote(outPath) + "' (FORMAT PARQUET, COMPRESSION ZSTD);"
+	}
+	cmd := newDuckDBCommand(commandCtx, duckdb, "-c", copySQL)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		if len(output) > 0 {
+			return fmt.Errorf("intersect candidate stream to parquet with duckdb: %w: %s", err, strings.TrimSpace(string(output)))
+		}
+		return fmt.Errorf("intersect candidate stream to parquet with duckdb: %w", err)
+	}
+	return nil
 }
 
 func intersectCandidates(ctx context.Context, cfg Config, candidatePath string) (string, error) {

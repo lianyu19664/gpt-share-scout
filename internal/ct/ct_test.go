@@ -272,3 +272,86 @@ func TestIsRetryableErrHTTP2(t *testing.T) {
 		t.Fatal("context.Canceled should not be retryable")
 	}
 }
+
+func TestWatermarkStateRoundTripAndNextStartTile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+
+	empty, err := LoadWatermarkState(path)
+	if err != nil {
+		t.Fatalf("load missing state: %v", err)
+	}
+	if len(empty.Logs) != 0 {
+		t.Fatalf("expected empty logs, got %d", len(empty.Logs))
+	}
+
+	want := WatermarkState{
+		Version: 1,
+		Logs: map[string]LogWatermark{
+			"https://example.test/log": {
+				MonitoringURL: "https://example.test/log",
+				TreeSize:      515,
+				LastTile:      2,
+			},
+		},
+	}
+	if err := SaveWatermarkState(path, want); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+	got, err := LoadWatermarkState(path)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	wm := got.Logs["https://example.test/log"]
+	if wm.TreeSize != 515 || wm.LastTile != 2 {
+		t.Fatalf("unexpected watermark: %+v", wm)
+	}
+	// Partial trailing tile (515 % 256 != 0) must be re-scanned from LastTile.
+	if next := NextStartTile(wm); next != 2 {
+		t.Fatalf("NextStartTile(partial) = %d, want 2", next)
+	}
+	// Full trailing tile (512 % 256 == 0) advances to LastTile + 1.
+	if next := NextStartTile(LogWatermark{TreeSize: 512, LastTile: 1}); next != 2 {
+		t.Fatalf("NextStartTile(full) = %d, want 2", next)
+	}
+}
+
+func TestPlanShardRangesIncrementalMinStart(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/checkpoint" {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte("tree_size 1280\nroot_hash abc\n"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	shard := Shard{Name: "test_log", MonitoringURL: server.URL, Provider: "geomys"}
+	// TreeSize 1280 => lastTile = 4; MinStartTile = 3 => expects [3, 4] without fetching any tiles.
+	parts, err := PlanShardRanges(context.Background(), Config{
+		HTTPClient:   server.Client(),
+		HasMinStart:  true,
+		MinStartTile: 3,
+	}, shard, 10)
+	if err != nil {
+		t.Fatalf("incremental plan failed: %v", err)
+	}
+	if len(parts) != 1 || parts[0].StartTile != 3 || parts[0].EndTile != 4 || parts[0].TreeSize != 1280 {
+		t.Fatalf("unexpected incremental parts: %+v", parts)
+	}
+	// MinStartTile past lastTile => empty plan (0 new tiles).
+	none, err := PlanShardRanges(context.Background(), Config{
+		HTTPClient:   server.Client(),
+		HasMinStart:  true,
+		MinStartTile: 5,
+	}, shard, 10)
+	if err != nil {
+		t.Fatalf("up-to-date incremental plan failed: %v", err)
+	}
+	if len(none) != 0 {
+		t.Fatalf("expected 0 parts when up-to-date, got %+v", none)
+	}
+}
