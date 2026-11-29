@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -74,7 +75,7 @@ func runUI(ctx context.Context, args []string) error {
 
 func runProbeCLI(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("run", flag.ContinueOnError)
-	inputPath := flags.String("input", "", "input harvest_<run_id>.jsonl.zst or .jsonl.zst.enc path")
+	inputPath := flags.String("input", "", "input harvest file, directory, or glob pattern (.jsonl.zst / .jsonl.zst.enc)")
 	decryptKey := flags.String("decrypt-key", "", "AES-256-CBC passphrase for .enc harvest input (defaults to ARTIFACT_KEY env)")
 	dbPath := flags.String("db", "prober.db", "SQLite database path")
 	concurrency := flags.Int("concurrency", 256, "maximum concurrent probes")
@@ -135,15 +136,10 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 		return err
 	}
 
-	reader, err := model.NewJSONLZstdReaderWithKey(ctx, filepath.Clean(cfg.Input), cfg.DecryptKey)
+	inputFiles, err := resolveHarvestInputs(cfg.Input)
 	if err != nil {
-		return fmt.Errorf("open harvest input: %w", err)
+		return fmt.Errorf("resolve harvest input: %w", err)
 	}
-	defer func() {
-		if closeErr := reader.Close(); closeErr != nil && retErr == nil {
-			retErr = closeErr
-		}
-	}()
 
 	type workItem struct {
 		hostname string
@@ -263,39 +259,56 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 	}
 
 	dispatched := 0
-	for {
-		if ctx.Err() != nil {
+	for _, inPath := range inputFiles {
+		if ctx.Err() != nil || (cfg.MaxHosts > 0 && dispatched >= cfg.MaxHosts) {
 			break
 		}
-		if cfg.MaxHosts > 0 && dispatched >= cfg.MaxHosts {
-			break
-		}
-		var cand model.Candidate
-		ok, err := reader.Next(ctx, &cand)
-		if err != nil {
+		reader, openErr := model.NewJSONLZstdReaderWithKey(ctx, inPath, cfg.DecryptKey)
+		if openErr != nil {
 			close(jobs)
 			wg.Wait()
 			close(saveCh)
 			saveWG.Wait()
-			return fmt.Errorf("read candidate: %w", err)
+			return fmt.Errorf("open harvest input %q: %w", inPath, openErr)
 		}
-		if !ok {
-			break
-		}
-		if cfg.Resume {
-			done, checkErr := st.IsScanned(ctx, cand.Hostname)
-			if checkErr != nil {
-				recordErr(checkErr)
-				continue
+		for {
+			if ctx.Err() != nil {
+				break
 			}
-			if done {
-				continue
+			if cfg.MaxHosts > 0 && dispatched >= cfg.MaxHosts {
+				break
+			}
+			var cand model.Candidate
+			ok, readErr := reader.Next(ctx, &cand)
+			if readErr != nil {
+				_ = reader.Close()
+				close(jobs)
+				wg.Wait()
+				close(saveCh)
+				saveWG.Wait()
+				return fmt.Errorf("read candidate from %q: %w", inPath, readErr)
+			}
+			if !ok {
+				break
+			}
+			if cfg.Resume {
+				done, checkErr := st.IsScanned(ctx, cand.Hostname)
+				if checkErr != nil {
+					recordErr(checkErr)
+					continue
+				}
+				if done {
+					continue
+				}
+			}
+			select {
+			case jobs <- workItem{hostname: cand.Hostname, origin: cand.Origin, attempt: 0}:
+				dispatched++
+			case <-ctx.Done():
 			}
 		}
-		select {
-		case jobs <- workItem{hostname: cand.Hostname, origin: cand.Origin, attempt: 0}:
-			dispatched++
-		case <-ctx.Done():
+		if closeErr := reader.Close(); closeErr != nil {
+			recordErr(closeErr)
 		}
 	}
 
@@ -357,4 +370,48 @@ func runExport(ctx context.Context, args []string) (retErr error) {
 		w = f
 	}
 	return st.Export(ctx, w, *format, *verdict)
+}
+
+func resolveHarvestInputs(raw string) ([]string, error) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return nil, errors.New("input path is empty")
+	}
+	if strings.ContainsAny(cleaned, "*?[") {
+		matches, err := filepath.Glob(cleaned)
+		if err != nil {
+			return nil, fmt.Errorf("glob %q: %w", cleaned, err)
+		}
+		if len(matches) == 0 {
+			return nil, fmt.Errorf("no harvest files matched pattern %q", cleaned)
+		}
+		sort.Strings(matches)
+		return matches, nil
+	}
+	info, err := os.Stat(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return []string{filepath.Clean(cleaned)}, nil
+	}
+	entries, err := os.ReadDir(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		lower := strings.ToLower(entry.Name())
+		if strings.HasSuffix(lower, ".jsonl.zst") || strings.HasSuffix(lower, ".jsonl.zst.enc") {
+			files = append(files, filepath.Join(cleaned, entry.Name()))
+		}
+	}
+	if len(files) == 0 {
+		return nil, fmt.Errorf("directory %q contains no .jsonl.zst or .jsonl.zst.enc files", cleaned)
+	}
+	sort.Strings(files)
+	return files, nil
 }

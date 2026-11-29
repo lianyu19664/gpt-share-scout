@@ -231,7 +231,7 @@ SHARD_SAAS_COUNT="$(env -u CODEX_CI -u CODEX_THREAD_ID -u CODEX_AGENT duckdb -cs
   --run-id "$RUN_ID" \
   --shards-dir "$TMP_ROOT" \
   --out "$TMP_ROOT/harvest_${RUN_ID}.jsonl.zst" \
-  --dns-servers "$DNS_ADDR"
+
 
 [[ -s "$TMP_ROOT/harvest_${RUN_ID}.jsonl.zst" ]]
 FINAL="$TMP_ROOT/harvest_${RUN_ID}.jsonl.zst"

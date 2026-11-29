@@ -38,11 +38,6 @@ on:
         required: false
         default: '24'
         type: string
-      dns_concurrency:
-        description: 'Concurrent DNS probe workers per finalize bucket job'
-        required: false
-        default: '1024'
-        type: string
       resume_batch_tag:
         description: 'Existing batch-* release tag to resume (skips prepare-zones)'
         required: false
@@ -284,15 +279,21 @@ jobs:
           export PATH="$PWD/.local/bin:$PATH"
           gh release download "${{ needs.prepare.outputs.release_tag }}" --pattern "harvester-linux-amd64" -O harvester
           chmod +x harvester
-      - name: Single-pass dedup and streaming DNS probe for assigned hash bucket
+      - name: Single-pass deduplicate and publish encrypted volume part
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
           PART: ${{ matrix.part }}
-          DNS_CONC: ${{ inputs.dns_concurrency || '1024' }}
         run: |
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
+          batch_id="${BATCH_TAG#batch-}"
+          part_pad="$(printf '%02d' "$PART")"
+          out_enc="harvest_${batch_id}_part_${part_pad}.jsonl.zst.enc"
+          if gh release view "$BATCH_TAG" --json assets --jq '.assets[].name' | grep -qx "$out_enc"; then
+            echo "Volume ${out_enc} already exists in ${BATCH_TAG}; skipping."
+            exit 0
+          fi
           WORK_TMP="$(mktemp -d)"
           trap 'rm -rf "$WORK_TMP"' EXIT
           mkdir -p "$WORK_TMP/release-assets"
@@ -307,15 +308,12 @@ jobs:
             openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$WORK_TMP/release-assets/$asset" -out "$plain"
             rm -f "$WORK_TMP/release-assets/$asset"
           done
-          out_plain="$WORK_TMP/live_part_${PART}.jsonl.zst"
-          out_enc="live_part_${PART}.jsonl.zst.enc"
+          out_plain="$WORK_TMP/harvest_${batch_id}_part_${part_pad}.jsonl.zst"
           ./harvester finalize \
             --shards-dir "$WORK_TMP/release-assets" \
             --dedup-buckets 16 \
             --bucket-start "$PART" \
             --bucket-end "$PART" \
-            --dns-concurrency "$DNS_CONC" \
-            --skip-aaaa=true \
             --out "$out_plain"
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$out_plain" -out "$out_enc"
           uploaded=0
@@ -325,37 +323,28 @@ jobs:
           done
           test "$uploaded" -eq 1
 
-  merge:
+  publish:
     needs: [prepare, scan, finalize_bucket]
     if: always() && needs.finalize_bucket.result == 'success'
     runs-on: ubuntu-latest
     steps:
-      - name: Merge 16 Zstd frames, enforce completeness gate, and clean staged assets
+      - name: Verify 16 volume parts, commit watermark, and clean staged assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
           SCAN_RESULT: ${{ needs.scan.result }}
           RESUME_BATCH_TAG: ${{ inputs.resume_batch_tag }}
         run: |
           WORK_TMP="$(mktemp -d)"
           trap 'rm -rf "$WORK_TMP"' EXIT
-          mkdir -p "$WORK_TMP/merged-parts"
-          parts=()
-          for part in $(seq 0 15); do
-            gh release download "$BATCH_TAG" --pattern "live_part_${part}.jsonl.zst.enc" --dir "$WORK_TMP/merged-parts"
-            plain="$WORK_TMP/merged-parts/live_part_${part}.jsonl.zst"
-            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY \
-              -in "$WORK_TMP/merged-parts/live_part_${part}.jsonl.zst.enc" \
-              -out "$plain"
-            rm -f "$WORK_TMP/merged-parts/live_part_${part}.jsonl.zst.enc"
-            parts+=("$plain")
-          done
           batch_id="${BATCH_TAG#batch-}"
-          out_plain="$WORK_TMP/harvest_${batch_id}.jsonl.zst"
-          out_enc="harvest_${batch_id}.jsonl.zst.enc"
-          cat "${parts[@]}" > "$out_plain"
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$out_plain" -out "$out_enc"
-          gh release upload "$BATCH_TAG" "$out_enc" --clobber
+          assets_list="$(gh release view "$BATCH_TAG" --json assets --jq '.assets[].name')"
+          for part in $(seq -w 0 15); do
+            expected="harvest_${batch_id}_part_${part}.jsonl.zst.enc"
+            if ! echo "$assets_list" | grep -qx "$expected"; then
+              echo "Missing expected volume asset: ${expected}" >&2
+              exit 1
+            fi
+          done
 
           is_complete="false"
           if [[ "${SCAN_RESULT}" == "success" ]] || [[ -n "${RESUME_BATCH_TAG:-}" && "${SCAN_RESULT}" == "skipped" ]]; then
@@ -376,7 +365,7 @@ jobs:
             for asset in "${staged_assets[@]}"; do
               gh release delete-asset "$BATCH_TAG" "$asset" --yes || true
             done
-            gh release edit "$BATCH_TAG" --prerelease=false
+            gh release edit "$BATCH_TAG" --prerelease=false --notes "Completed 16-part encrypted harvest (${BATCH_TAG}). Download all harvest_${batch_id}_part_00..15.jsonl.zst.enc files into one folder and point prober --input to that folder."
           else
             echo "Scan stage was incomplete (scan=${SCAN_RESULT}); keeping ${BATCH_TAG} as prerelease and preserving staged shards for recovery."
             gh release edit "$BATCH_TAG" --prerelease=true --notes "Incomplete harvest (scan=${SCAN_RESULT}); staged shards preserved for resume_batch_tag recovery."

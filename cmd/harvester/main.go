@@ -14,11 +14,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"gpt-share-scout/internal/ct"
-	"gpt-share-scout/internal/dns"
 	"gpt-share-scout/internal/model"
 	"gpt-share-scout/internal/zones"
 )
@@ -289,9 +287,6 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 	runID := flags.String("run-id", "", "harvest run identifier")
 	shardsDir := flags.String("shards-dir", ".", "directory containing shard_*.parquet or shard_*.jsonl.zst")
 	out := flags.String("out", "", "final JSONL Zstandard path")
-	dnsServers := flags.String("dns-servers", "", "comma-separated DNS servers")
-	dnsConcurrency := flags.Int("dns-concurrency", 1024, "maximum concurrent DNS probes")
-	skipAAAA := flags.Bool("skip-aaaa", true, "skip AAAA fallback queries when A record has no public address")
 	dedupBuckets := flags.Int("dedup-buckets", defaultDedupBuckets, "hash buckets for memory-bounded DuckDB deduplication")
 	bucketStart := flags.Int("bucket-start", 0, "inclusive starting hash bucket index for parallel finalize")
 	bucketEnd := flags.Int("bucket-end", -1, "inclusive ending hash bucket index (-1 = last bucket)")
@@ -307,9 +302,6 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 		}
 		*out = "harvest_" + safeName(*runID) + ".jsonl.zst"
 	}
-	if *dnsConcurrency < 1 {
-		return fmt.Errorf("finalize --dns-concurrency must be positive")
-	}
 	if *dedupBuckets < 1 {
 		*dedupBuckets = 1
 	}
@@ -322,16 +314,6 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 		return fmt.Errorf("find jsonl shard outputs: %w", err)
 	}
 	useParquet := len(parquetPaths) > 0
-	config := dns.DefaultConfig()
-	if *dnsServers != "" {
-		config.Servers = splitComma(*dnsServers)
-	}
-	config.Concurrency = *dnsConcurrency
-	config.SkipAAAA = *skipAAAA
-	prober, err := dns.NewProber(config)
-	if err != nil {
-		return fmt.Errorf("create DNS prober: %w", err)
-	}
 	writer, err := model.NewJSONLZstdWriter(ctx, *out)
 	if err != nil {
 		return fmt.Errorf("open final output: %w", err)
@@ -373,8 +355,8 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 			return fmt.Errorf("deduplicate candidates (bucket %d/%d): %w", bucket+1, *dedupBuckets, errors.Join(err, closeErr))
 		}
 		dedupDur := time.Since(bStart)
-		pStart := time.Now()
-		bucketUnique, streamErr := streamFinalizeCandidates(ctx, prober, writer, joinedPath, *dnsConcurrency)
+		wStart := time.Now()
+		bucketUnique, streamErr := streamFinalizeCandidates(ctx, writer, joinedPath)
 		totalUnique += bucketUnique
 		removeErr := os.Remove(joinedPath)
 		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
@@ -384,21 +366,14 @@ func runFinalize(ctx context.Context, args []string) (retErr error) {
 			closeErr := writer.Close()
 			return fmt.Errorf("finalize candidates (bucket %d/%d): %w", bucket+1, *dedupBuckets, errors.Join(streamErr, closeErr))
 		}
-		fmt.Fprintf(os.Stderr, "finalize bucket %d/%d: unique=%d dedup=%s probe=%s\n",
-			bucket+1, *dedupBuckets, bucketUnique, dedupDur.Round(time.Millisecond), time.Since(pStart).Round(time.Millisecond))
+		fmt.Fprintf(os.Stderr, "finalize bucket %d/%d: unique=%d dedup=%s write=%s\n",
+			bucket+1, *dedupBuckets, bucketUnique, dedupDur.Round(time.Millisecond), time.Since(wStart).Round(time.Millisecond))
 	}
-	stats := prober.Stats()
-	elapsed := time.Since(finStart)
-	qps := float64(stats.Total) / elapsed.Seconds()
-	livePct := 0.0
-	if stats.Total > 0 {
-		livePct = float64(stats.Live) * 100.0 / float64(stats.Total)
-	}
-	fmt.Fprintf(os.Stderr, "finalize metrics [buckets %d..%d/%d]: unique=%d probed=%d live=%d (%.2f%%) nxdomain=%d retries=%d elapsed=%s qps=%.1f\n",
-		startBucket, endBucket, *dedupBuckets, totalUnique, stats.Total, stats.Live, livePct, stats.NXDomain, stats.Retries, elapsed.Round(time.Millisecond), qps)
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("close final output: %w", err)
 	}
+	fmt.Fprintf(os.Stderr, "finalize metrics [buckets %d..%d/%d]: unique=%d elapsed=%s\n",
+		startBucket, endBucket, *dedupBuckets, totalUnique, time.Since(finStart).Round(time.Millisecond))
 	return retErr
 }
 
@@ -507,7 +482,7 @@ func shardsHaveCandidates(ctx context.Context, shardsDir string) (bool, error) {
 	return false, nil
 }
 
-func streamFinalizeCandidates(ctx context.Context, prober *dns.Prober, writer *model.JSONLZstdWriter, path string, concurrency int) (uniqueCount uint64, retErr error) {
+func streamFinalizeCandidates(ctx context.Context, writer *model.JSONLZstdWriter, path string) (uniqueCount uint64, retErr error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return 0, fmt.Errorf("open deduplicated candidates: %w", err)
@@ -532,80 +507,31 @@ func streamFinalizeCandidates(ctx context.Context, prober *dns.Prober, writer *m
 		}
 	}
 	sctCol, hasSCT := columns["sct_timestamp"]
-	if concurrency < 1 {
-		concurrency = 1024
-	}
-
-	pipeCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	jobs := make(chan model.Candidate, concurrency*4)
-	live := make(chan model.Candidate, concurrency*2)
-
-	var writeErr error
-	var writeDone sync.WaitGroup
-	writeDone.Add(1)
-	go func() {
-		defer writeDone.Done()
-		for cand := range live {
-			if err := writer.Write(pipeCtx, cand); err != nil {
-				writeErr = fmt.Errorf("write live candidate %q: %w", cand.Hostname, err)
-				cancel()
-				return
-			}
-		}
-	}()
-
-	var workerWG sync.WaitGroup
-	workerWG.Add(concurrency)
-	for i := 0; i < concurrency; i++ {
-		go func() {
-			defer workerWG.Done()
-			for cand := range jobs {
-				if pipeCtx.Err() != nil {
-					return
-				}
-				res, _ := prober.Probe(pipeCtx, cand.Hostname)
-				if len(res.Addresses) == 0 {
-					continue
-				}
-				select {
-				case live <- cand:
-				case <-pipeCtx.Done():
-					return
-				}
-			}
-		}()
-	}
-
-	var readErr error
 	for {
+		if err := ctx.Err(); err != nil {
+			return uniqueCount, err
+		}
 		row, err := reader.Read()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			readErr = fmt.Errorf("read deduplicated candidate: %w", err)
-			break
+			return uniqueCount, fmt.Errorf("read deduplicated candidate: %w", err)
 		}
 		if len(row) != len(header) {
-			readErr = fmt.Errorf("deduplicated candidate row has %d columns, want %d", len(row), len(header))
-			break
+			return uniqueCount, fmt.Errorf("deduplicated candidate row has %d columns, want %d", len(row), len(header))
 		}
 		entryIndex, err := strconv.ParseUint(row[columns["entry_index"]], 10, 64)
 		if err != nil {
-			readErr = fmt.Errorf("parse candidate entry index: %w", err)
-			break
+			return uniqueCount, fmt.Errorf("parse candidate entry index: %w", err)
 		}
 		notBefore, err := parseDuckTime(row[columns["not_before"]])
 		if err != nil {
-			readErr = fmt.Errorf("parse candidate not_before: %w", err)
-			break
+			return uniqueCount, fmt.Errorf("parse candidate not_before: %w", err)
 		}
 		notAfter, err := parseDuckTime(row[columns["not_after"]])
 		if err != nil {
-			readErr = fmt.Errorf("parse candidate not_after: %w", err)
-			break
+			return uniqueCount, fmt.Errorf("parse candidate not_after: %w", err)
 		}
 		var sctTime time.Time
 		if hasSCT && strings.TrimSpace(row[sctCol]) != "" {
@@ -624,30 +550,10 @@ func streamFinalizeCandidates(ctx context.Context, prober *dns.Prober, writer *m
 				NotAfter:     notAfter,
 			},
 		}
+		if err := writer.Write(ctx, cand); err != nil {
+			return uniqueCount, fmt.Errorf("write deduplicated candidate %q: %w", cand.Hostname, err)
+		}
 		uniqueCount++
-		select {
-		case jobs <- cand:
-		case <-pipeCtx.Done():
-			break
-		}
-		if pipeCtx.Err() != nil {
-			break
-		}
-	}
-
-	close(jobs)
-	workerWG.Wait()
-	close(live)
-	writeDone.Wait()
-
-	if readErr != nil {
-		return uniqueCount, readErr
-	}
-	if writeErr != nil {
-		return uniqueCount, writeErr
-	}
-	if err := ctx.Err(); err != nil {
-		return uniqueCount, err
 	}
 	return uniqueCount, nil
 }
