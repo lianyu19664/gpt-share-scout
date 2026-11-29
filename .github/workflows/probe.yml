@@ -37,6 +37,11 @@ on:
         required: false
         default: true
         type: boolean
+      keyword_filter:
+        description: 'Hostname keyword whitelist (empty=full scan, ai=built-in AI whitelist, or comma-separated terms)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -76,13 +81,19 @@ jobs:
           BATCH_TAG: ${{ inputs.batch_tag }}
           PARTS_CSV: ${{ inputs.parts }}
           SUBSHARDS: ${{ inputs.subshards_per_part }}
+          KEYWORD_FILTER: ${{ inputs.keyword_filter }}
         run: |
           if [[ -z "${ARTIFACT_KEY:-}" ]]; then
             echo "ARTIFACT_KEY secret is required to decrypt harvest volumes and encrypt probe hits" >&2
             exit 1
           fi
           batch_id="${BATCH_TAG#batch-}"
-          probe_tag="probe-${batch_id}"
+          kw_norm="$(printf '%s' "${KEYWORD_FILTER:-}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
+          if [[ -n "$kw_norm" && "$kw_norm" != "none" && "$kw_norm" != "all" ]]; then
+            probe_tag="probe-${kw_norm:0:16}-${batch_id}"
+          else
+            probe_tag="probe-${batch_id}"
+          fi
           echo "probe_tag=${probe_tag}" >> "$GITHUB_OUTPUT"
           gh release view "$probe_tag" >/dev/null 2>&1 || gh release create "$probe_tag" --prerelease --title "$probe_tag" --notes "Encrypted cloud probe hits for ${BATCH_TAG}"
           tasks_json="$(python3 - << 'PY'
@@ -127,6 +138,7 @@ jobs:
           CONCURRENCY: ${{ inputs.concurrency }}
           MAX_HOSTS: ${{ inputs.max_hosts }}
           SKIP_WAF: ${{ inputs.skip_waf_store }}
+          KEYWORD_FILTER: ${{ inputs.keyword_filter }}
         run: |
           out_enc="probe_hits_part_${PART}_s${SHARD_IDX}.jsonl.enc"
           if gh release view "$PROBE_TAG" --json assets --jq '.assets[].name' | grep -qx "$out_enc"; then
@@ -148,6 +160,7 @@ jobs:
             --shard-total "$SHARD_TOT" \
             --resume=false \
             --skip-waf-store="$SKIP_WAF" \
+            --keyword-filter "$KEYWORD_FILTER" \
             --export-out "$hits_plain"
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$hits_plain" -out "$out_enc"
           uploaded=0

@@ -86,6 +86,7 @@ func runProbeCLI(ctx context.Context, args []string) error {
 	shardIndex := flags.Int("shard-index", 0, "0-based sub-shard index for distributed probing")
 	shardTotal := flags.Int("shard-total", 1, "total sub-shards for distributed probing")
 	exportOut := flags.String("export-out", "", "optional path to auto-export non-Unknown JSONL hits after run")
+	keywordFilter := flags.String("keyword-filter", "", "optional hostname keyword whitelist (empty=full scan, \"ai\"=built-in AI whitelist, or comma-separated terms)")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -93,17 +94,18 @@ func runProbeCLI(ctx context.Context, args []string) error {
 		return err
 	}
 	cfg := ui.RunConfig{
-		Input:        *inputPath,
-		DecryptKey:   *decryptKey,
-		DB:           *dbPath,
-		Concurrency:  *concurrency,
-		DNSServers:   *dnsServers,
-		Resume:       *resume,
-		SkipWAFStore: *skipWAFStore,
-		MaxHosts:     *maxHosts,
-		ShardIndex:   *shardIndex,
-		ShardTotal:   *shardTotal,
-		ExportOut:    *exportOut,
+		Input:         *inputPath,
+		DecryptKey:    *decryptKey,
+		DB:            *dbPath,
+		Concurrency:   *concurrency,
+		DNSServers:    *dnsServers,
+		Resume:        *resume,
+		SkipWAFStore:  *skipWAFStore,
+		MaxHosts:      *maxHosts,
+		ShardIndex:    *shardIndex,
+		ShardTotal:    *shardTotal,
+		ExportOut:     *exportOut,
+		KeywordFilter: *keywordFilter,
 	}
 	return executeProbe(ctx, cfg, nil)
 }
@@ -276,7 +278,9 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 		saveWG.Wait()
 		return fmt.Errorf("invalid shard index %d for total %d", shardIndex, shardTotal)
 	}
+	matcher := probe.NewKeywordMatcher(cfg.KeywordFilter)
 	var rowIndex int
+	var matchedByKeyword, skippedByKeyword int64
 	dispatched := 0
 	for _, inPath := range inputFiles {
 		if ctx.Err() != nil || (cfg.MaxHosts > 0 && dispatched >= cfg.MaxHosts) {
@@ -309,6 +313,13 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 			}
 			if !ok {
 				break
+			}
+			if matcher != nil {
+				if !matcher.Match(cand.Hostname) {
+					skippedByKeyword++
+					continue
+				}
+				matchedByKeyword++
 			}
 			if shardTotal > 1 {
 				match := rowIndex%shardTotal == shardIndex
@@ -356,6 +367,9 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 	wg.Wait()
 	close(saveCh)
 	saveWG.Wait()
+	if matcher != nil {
+		fmt.Printf("keyword filter %q: matched=%d skipped=%d dispatched=%d\n", cfg.KeywordFilter, matchedByKeyword, skippedByKeyword, dispatched)
+	}
 	if strings.TrimSpace(cfg.ExportOut) != "" {
 		outFile, createErr := os.Create(filepath.Clean(cfg.ExportOut))
 		if createErr != nil {

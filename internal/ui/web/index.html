@@ -89,6 +89,8 @@
         </div>
         <label>上游 DNS（逗号分隔，留空用默认）</label>
         <input id="fDNS" type="text" placeholder="1.1.1.1:53,8.8.8.8:53,9.9.9.9:53" />
+        <label>关键词白名单 (--keyword-filter，留空=全量，填 ai 启用 AI 白名单)</label>
+        <input id="fKeyword" type="text" placeholder="留空=全量扫描，填 ai 或逗号分隔自定义词" />
         <div class="row">
           <label class="chk"><input id="fResume" type="checkbox" checked /> 断点续跑 (--resume)</label>
           <label class="chk"><input id="fSkipWAF" type="checkbox" /> 不落库 WAF</label>
@@ -204,6 +206,7 @@
         concurrency: parseInt(document.getElementById('fConc').value, 10) || 256,
         max_hosts: parseInt(document.getElementById('fMax').value, 10) || 0,
         dns_servers: document.getElementById('fDNS').value.trim(),
+        keyword_filter: document.getElementById('fKeyword').value.trim(),
         resume: document.getElementById('fResume').checked,
         skip_waf_store: document.getElementById('fSkipWAF').checked,
       };

@@ -27,17 +27,18 @@ var webAssets embed.FS
 
 // RunConfig carries parameters submitted by the UI to start a probe run.
 type RunConfig struct {
-	Input        string `json:"input"`
-	DecryptKey   string `json:"decrypt_key"`
-	DB           string `json:"db"`
-	Concurrency  int    `json:"concurrency"`
-	DNSServers   string `json:"dns_servers"`
-	Resume       bool   `json:"resume"`
-	SkipWAFStore bool   `json:"skip_waf_store"`
-	MaxHosts     int    `json:"max_hosts"`
-	ShardIndex   int    `json:"shard_index"`
-	ShardTotal   int    `json:"shard_total"`
-	ExportOut    string `json:"export_out"`
+	Input         string `json:"input"`
+	DecryptKey    string `json:"decrypt_key"`
+	DB            string `json:"db"`
+	Concurrency   int    `json:"concurrency"`
+	DNSServers    string `json:"dns_servers"`
+	Resume        bool   `json:"resume"`
+	SkipWAFStore  bool   `json:"skip_waf_store"`
+	MaxHosts      int    `json:"max_hosts"`
+	ShardIndex    int    `json:"shard_index"`
+	ShardTotal    int    `json:"shard_total"`
+	ExportOut     string `json:"export_out"`
+	KeywordFilter string `json:"keyword_filter"`
 }
 
 // RecentItem is a compact non-Unknown hit shown in the live dashboard table.
