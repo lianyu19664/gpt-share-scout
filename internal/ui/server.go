@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,12 @@ type RecentItem struct {
 	Reason         string `json:"reason,omitempty"`
 }
 
+// ErrorCount summarizes a normalized retry/transport error reason and its count.
+type ErrorCount struct {
+	Message string `json:"message"`
+	Count   int64  `json:"count"`
+}
+
 // Snapshot is the JSON state broadcast over SSE and /api/state.
 type Snapshot struct {
 	Running                 bool         `json:"running"`
@@ -63,6 +70,9 @@ type Snapshot struct {
 	Blocked                 int64        `json:"blocked"`
 	Unknown                 int64        `json:"unknown"`
 	RetryScheduled          int64        `json:"retry_scheduled"`
+	KeywordMatched          int64        `json:"keyword_matched"`
+	KeywordSkipped          int64        `json:"keyword_skipped"`
+	TopErrors               []ErrorCount `json:"top_errors,omitempty"`
 	LastError               string       `json:"last_error,omitempty"`
 	Recent                  []RecentItem `json:"recent"`
 }
@@ -78,16 +88,22 @@ type Tracker struct {
 	blockedCount   atomic.Int64
 	unknownCount   atomic.Int64
 	retryScheduled atomic.Int64
+	keywordMatched atomic.Int64
+	keywordSkipped atomic.Int64
 
 	mu        sync.Mutex
 	startedAt time.Time
 	lastError string
 	recent    []RecentItem
+	errCounts map[string]int64
 }
 
 // NewTracker constructs a fresh telemetry tracker.
 func NewTracker() *Tracker {
-	return &Tracker{recent: make([]RecentItem, 0, 100)}
+	return &Tracker{
+		recent:    make([]RecentItem, 0, 100),
+		errCounts: make(map[string]int64),
+	}
 }
 
 // ResetForRun clears counters when a new probe run begins.
@@ -100,12 +116,15 @@ func (t *Tracker) ResetForRun() {
 	t.blockedCount.Store(0)
 	t.unknownCount.Store(0)
 	t.retryScheduled.Store(0)
+	t.keywordMatched.Store(0)
+	t.keywordSkipped.Store(0)
 	t.running.Store(true)
 
 	t.mu.Lock()
 	t.startedAt = time.Now()
 	t.lastError = ""
 	t.recent = t.recent[:0]
+	clear(t.errCounts)
 	t.mu.Unlock()
 }
 
@@ -128,6 +147,72 @@ func (t *Tracker) WorkerLeave() { t.activeWorkers.Add(-1) }
 
 // RecordRetry increments the scheduled retry counter.
 func (t *Tracker) RecordRetry() { t.retryScheduled.Add(1) }
+
+// RecordKeywordMatch increments the keyword whitelist match counter.
+func (t *Tracker) RecordKeywordMatch() { t.keywordMatched.Add(1) }
+
+// RecordKeywordSkip increments the keyword whitelist skip counter.
+func (t *Tracker) RecordKeywordSkip() { t.keywordSkipped.Add(1) }
+
+// RecordRetryError increments the retry counter and tallies a normalized error bucket.
+func (t *Tracker) RecordRetryError(err error) {
+	t.retryScheduled.Add(1)
+	if err == nil {
+		return
+	}
+	bucket := normalizeRetryError(err)
+	t.mu.Lock()
+	if t.errCounts == nil {
+		t.errCounts = make(map[string]int64)
+	}
+	if _, exists := t.errCounts[bucket]; exists || len(t.errCounts) < 50 {
+		t.errCounts[bucket]++
+	} else {
+		t.errCounts["其他错误"]++
+	}
+	t.mu.Unlock()
+}
+
+func normalizeRetryError(err error) string {
+	raw := strings.TrimSpace(err.Error())
+	lower := strings.ToLower(raw)
+	switch {
+	case strings.Contains(lower, "dns name does not exist") || strings.Contains(lower, "nxdomain"):
+		return "DNS: 域名不存在 (NXDOMAIN)"
+	case strings.Contains(lower, "dns apex is known dead"):
+		return "DNS: 主域已标记不可达 (DeadApex)"
+	case strings.Contains(lower, "no public unicast") || strings.Contains(lower, "no public addresses"):
+		return "DNS: 无公网 IP 地址"
+	case strings.Contains(lower, "no such host"):
+		return "DNS: 无法解析主机 (no such host)"
+	case strings.Contains(lower, "i/o timeout") || strings.Contains(lower, "context deadline exceeded") || strings.Contains(lower, "client.timeout"):
+		if strings.Contains(lower, "dns ") || strings.Contains(lower, "resolve ") {
+			return "DNS: 解析超时"
+		}
+		return "HTTPS: 连接或请求超时"
+	case strings.Contains(lower, "connection refused"):
+		return "HTTPS: 连接被拒绝 (connection refused)"
+	case strings.Contains(lower, "connection reset"):
+		return "HTTPS: 连接被重置 (connection reset)"
+	case strings.Contains(lower, "tls:") || strings.Contains(lower, "x509:"):
+		return "TLS: 证书校验或握手失败"
+	case strings.Contains(lower, "too many open files"):
+		return "系统: 文件句柄耗尽 (too many open files)"
+	case strings.Contains(lower, "wsaenobufs") || strings.Contains(lower, "no buffer space"):
+		return "系统: 临时端口/缓冲区耗尽 (ENOBUFS)"
+	case strings.Contains(lower, "http_429") || strings.Contains(lower, "rate_limited"):
+		return "HTTP 429: 触发限流"
+	case strings.Contains(lower, "http_503"):
+		return "HTTP 503: 服务不可用"
+	case strings.Contains(lower, "eof"):
+		return "HTTPS: 对端提前断开 (EOF)"
+	}
+	runes := []rune(raw)
+	if len(runes) > 96 {
+		return string(runes[:96]) + "..."
+	}
+	return raw
+}
 
 // RecordResult updates verdict counters and appends non-Unknown hits to the ring buffer.
 func (t *Tracker) RecordResult(res evaluate.Result) {
@@ -169,7 +254,21 @@ func (t *Tracker) Snapshot() Snapshot {
 	lastErr := t.lastError
 	recentCopy := make([]RecentItem, len(t.recent))
 	copy(recentCopy, t.recent)
+	topErrors := make([]ErrorCount, 0, len(t.errCounts))
+	for msg, cnt := range t.errCounts {
+		topErrors = append(topErrors, ErrorCount{Message: msg, Count: cnt})
+	}
 	t.mu.Unlock()
+
+	sort.Slice(topErrors, func(i, j int) bool {
+		if topErrors[i].Count != topErrors[j].Count {
+			return topErrors[i].Count > topErrors[j].Count
+		}
+		return topErrors[i].Message < topErrors[j].Message
+	})
+	if len(topErrors) > 5 {
+		topErrors = topErrors[:5]
+	}
 
 	scanned := t.scanned.Load()
 	var rate float64
@@ -189,6 +288,9 @@ func (t *Tracker) Snapshot() Snapshot {
 		Blocked:                 t.blockedCount.Load(),
 		Unknown:                 t.unknownCount.Load(),
 		RetryScheduled:          t.retryScheduled.Load(),
+		KeywordMatched:          t.keywordMatched.Load(),
+		KeywordSkipped:          t.keywordSkipped.Load(),
+		TopErrors:               topErrors,
 		LastError:               lastErr,
 		Recent:                  recentCopy,
 	}

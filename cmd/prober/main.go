@@ -46,8 +46,10 @@ func run(ctx context.Context, args []string) error {
 		return runExport(ctx, args[1:])
 	case "ui":
 		return runUI(ctx, args[1:])
+	case "filter":
+		return runFilter(ctx, args[1:])
 	case "help", "--help", "-h":
-		fmt.Println("usage: prober <run|export|ui> [flags]")
+		fmt.Println("usage: prober <run|export|ui|filter> [flags]")
 		return nil
 	default:
 		return fmt.Errorf("unknown subcommand %q\n%w", args[0], usageError())
@@ -55,7 +57,7 @@ func run(ctx context.Context, args []string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: prober <run|export|ui> [flags]")
+	return errors.New("usage: prober <run|export|ui|filter> [flags]")
 }
 
 func runUI(ctx context.Context, args []string) error {
@@ -190,7 +192,7 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 				}
 				queued, schedErr := st.ScheduleRetry(ctx, item.hostname, item.origin, item.attempt, 0, err)
 				if queued && tracker != nil {
-					tracker.RecordRetry()
+					tracker.RecordRetryError(err)
 				}
 				recordErr(schedErr)
 				continue
@@ -206,7 +208,7 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 				if errors.As(evalErr, &tErr) {
 					queued, schedErr := st.ScheduleRetry(ctx, item.hostname, item.origin, item.attempt, tErr.RetryAfter, tErr)
 					if queued && tracker != nil {
-						tracker.RecordRetry()
+						tracker.RecordRetryError(tErr)
 					}
 					recordErr(schedErr)
 					continue
@@ -317,9 +319,15 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 			if matcher != nil {
 				if !matcher.Match(cand.Hostname) {
 					skippedByKeyword++
+					if tracker != nil {
+						tracker.RecordKeywordSkip()
+					}
 					continue
 				}
 				matchedByKeyword++
+				if tracker != nil {
+					tracker.RecordKeywordMatch()
+				}
 			}
 			if shardTotal > 1 {
 				match := rowIndex%shardTotal == shardIndex
@@ -474,4 +482,74 @@ func resolveHarvestInputs(raw string) ([]string, error) {
 	}
 	sort.Strings(files)
 	return files, nil
+}
+
+func runFilter(ctx context.Context, args []string) (retErr error) {
+	flags := flag.NewFlagSet("filter", flag.ContinueOnError)
+	inputPath := flags.String("input", "", "input harvest file, directory, or glob pattern (.jsonl.zst / .jsonl.zst.enc)")
+	decryptKey := flags.String("decrypt-key", "", "AES-256-CBC passphrase for .enc harvest input (defaults to ARTIFACT_KEY env)")
+	keywordFilter := flags.String("keyword-filter", "ai", "hostname keyword whitelist (\"ai\", comma-separated terms, or empty to merge all)")
+	outPath := flags.String("out", "", "output .jsonl.zst path")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if strings.TrimSpace(*inputPath) == "" {
+		return errors.New("prober filter: --input is required")
+	}
+	if strings.TrimSpace(*outPath) == "" {
+		return errors.New("prober filter: --out is required")
+	}
+	inputFiles, err := resolveHarvestInputs(*inputPath)
+	if err != nil {
+		return fmt.Errorf("resolve harvest input: %w", err)
+	}
+	writer, err := model.NewJSONLZstdWriter(ctx, filepath.Clean(*outPath))
+	if err != nil {
+		return fmt.Errorf("create filtered output %q: %w", *outPath, err)
+	}
+	defer func() {
+		if closeErr := writer.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
+
+	matcher := probe.NewKeywordMatcher(*keywordFilter)
+	var matched, skipped int64
+	for _, inPath := range inputFiles {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		reader, openErr := model.NewJSONLZstdReaderWithKey(ctx, inPath, *decryptKey)
+		if openErr != nil {
+			return fmt.Errorf("open harvest input %q: %w", inPath, openErr)
+		}
+		for {
+			var cand model.Candidate
+			ok, readErr := reader.Next(ctx, &cand)
+			if readErr != nil {
+				_ = reader.Close()
+				return fmt.Errorf("read candidate from %q: %w", inPath, readErr)
+			}
+			if !ok {
+				break
+			}
+			if matcher != nil && !matcher.Match(cand.Hostname) {
+				skipped++
+				continue
+			}
+			if writeErr := writer.Write(ctx, cand); writeErr != nil {
+				_ = reader.Close()
+				return fmt.Errorf("write filtered candidate: %w", writeErr)
+			}
+			matched++
+		}
+		if closeErr := reader.Close(); closeErr != nil {
+			return fmt.Errorf("close harvest input %q: %w", inPath, closeErr)
+		}
+	}
+	fmt.Printf("filter %q: matched=%d skipped=%d out=%s\n", *keywordFilter, matched, skipped, filepath.Clean(*outPath))
+	return nil
 }
