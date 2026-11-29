@@ -454,6 +454,7 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 	var totalSeen atomic.Uint64
 	var keptCount atomic.Uint64
 	var infraDropped atomic.Uint64
+	var certPruned atomic.Uint64
 	var tilesScanned atomic.Uint64
 	var writeMu sync.Mutex
 
@@ -509,6 +510,10 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 		if !cert.NotAfter.After(now) || hasPoisonExtension(cert) {
 			return nil
 		}
+		if shouldPruneCertificate(cert) {
+			certPruned.Add(1)
+			return nil
+		}
 		globalEntryIdx := tile*tileWidth + entry.LocalIndex
 		for _, hostname := range certificateNames(cert) {
 			apex := registrableApex(hostname)
@@ -518,7 +523,7 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 			if isCloudSuffix(hostname) || isCloudSuffix(apex) || isParkedDomain(hostname) || isParkedDomain(apex) {
 				continue
 			}
-			if isInfraNoiseSubdomain(hostname, apex) {
+			if isInfraNoiseSubdomain(hostname, apex) || isDeepSubdomain(hostname) {
 				infraDropped.Add(1)
 				continue
 			}
@@ -590,8 +595,8 @@ func streamCandidates(ctx context.Context, client *http.Client, shard Shard, tre
 	elapsed := time.Since(started)
 	tiles := tilesScanned.Load()
 	tps := float64(tiles) / mathMax(elapsed.Seconds(), 0.001)
-	fmt.Fprintf(os.Stderr, "scan metrics [%s]: tiles=%d elapsed=%s rate=%.1f tiles/s candidates_seen=%d kept=%d infra_pruned=%d\n",
-		shard.Name, tiles, elapsed.Round(time.Millisecond), tps, totalSeen.Load(), keptCount.Load(), infraDropped.Load())
+	fmt.Fprintf(os.Stderr, "scan metrics [%s]: tiles=%d elapsed=%s rate=%.1f tiles/s candidates_seen=%d kept=%d infra_deep_pruned=%d cert_pruned=%d\n",
+		shard.Name, tiles, elapsed.Round(time.Millisecond), tps, totalSeen.Load(), keptCount.Load(), infraDropped.Load(), certPruned.Load())
 	return path, nil
 }
 
@@ -749,6 +754,25 @@ func extractTLD(apex string) string {
 		return norm
 	}
 	return norm[idx+1:]
+}
+
+func shouldPruneCertificate(cert *x509.Certificate) bool {
+	if cert == nil {
+		return true
+	}
+	// Prune OV/EV organizational certificates and bulk shared-hosting certs (>10 SANs).
+	if len(cert.Subject.Organization) > 0 {
+		return true
+	}
+	if len(cert.DNSNames) > 10 {
+		return true
+	}
+	return false
+}
+
+func isDeepSubdomain(hostname string) bool {
+	// Prune 5+ label auto-generated deep subdomains (e.g. a1b2.prod.us-east-1.corp.com).
+	return strings.Count(hostname, ".") >= 4
 }
 
 func isInfraNoiseSubdomain(hostname, apex string) bool {

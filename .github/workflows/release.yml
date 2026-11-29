@@ -55,6 +55,7 @@ jobs:
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" -o harvester-linux-amd64 ./cmd/harvester
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" -o prober-linux-amd64 ./cmd/prober
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w" -o prober-windows-amd64.exe ./cmd/prober
       - name: Publish GitHub release
         env:
@@ -63,7 +64,7 @@ jobs:
           if [[ -f .local/env.sh ]]; then . .local/env.sh; fi
           export PATH="$PWD/.local/bin:$PATH"
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" harvester-linux-amd64 prober-windows-amd64.exe --clobber
+            gh release upload "${GITHUB_REF_NAME}" harvester-linux-amd64 prober-linux-amd64 prober-windows-amd64.exe --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" harvester-linux-amd64 prober-windows-amd64.exe --title "${GITHUB_REF_NAME}" --generate-notes
+            gh release create "${GITHUB_REF_NAME}" harvester-linux-amd64 prober-linux-amd64 prober-windows-amd64.exe --title "${GITHUB_REF_NAME}" --generate-notes
           fi

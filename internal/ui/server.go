@@ -35,6 +35,9 @@ type RunConfig struct {
 	Resume       bool   `json:"resume"`
 	SkipWAFStore bool   `json:"skip_waf_store"`
 	MaxHosts     int    `json:"max_hosts"`
+	ShardIndex   int    `json:"shard_index"`
+	ShardTotal   int    `json:"shard_total"`
+	ExportOut    string `json:"export_out"`
 }
 
 // RecentItem is a compact non-Unknown hit shown in the live dashboard table.

@@ -83,6 +83,9 @@ func runProbeCLI(ctx context.Context, args []string) error {
 	resume := flags.Bool("resume", true, "skip hostnames already completed in SQLite")
 	skipWAFStore := flags.Bool("skip-waf-store", false, "do not persist WAF verdict rows into results table")
 	maxHosts := flags.Int("max-hosts", 0, "maximum candidates to process (0 = unlimited)")
+	shardIndex := flags.Int("shard-index", 0, "0-based sub-shard index for distributed probing")
+	shardTotal := flags.Int("shard-total", 1, "total sub-shards for distributed probing")
+	exportOut := flags.String("export-out", "", "optional path to auto-export non-Unknown JSONL hits after run")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -98,6 +101,9 @@ func runProbeCLI(ctx context.Context, args []string) error {
 		Resume:       *resume,
 		SkipWAFStore: *skipWAFStore,
 		MaxHosts:     *maxHosts,
+		ShardIndex:   *shardIndex,
+		ShardTotal:   *shardTotal,
+		ExportOut:    *exportOut,
 	}
 	return executeProbe(ctx, cfg, nil)
 }
@@ -258,6 +264,19 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 		go worker()
 	}
 
+	shardTotal := cfg.ShardTotal
+	if shardTotal < 1 {
+		shardTotal = 1
+	}
+	shardIndex := cfg.ShardIndex
+	if shardIndex < 0 || shardIndex >= shardTotal {
+		close(jobs)
+		wg.Wait()
+		close(saveCh)
+		saveWG.Wait()
+		return fmt.Errorf("invalid shard index %d for total %d", shardIndex, shardTotal)
+	}
+	var rowIndex int
 	dispatched := 0
 	for _, inPath := range inputFiles {
 		if ctx.Err() != nil || (cfg.MaxHosts > 0 && dispatched >= cfg.MaxHosts) {
@@ -290,6 +309,13 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 			}
 			if !ok {
 				break
+			}
+			if shardTotal > 1 {
+				match := rowIndex%shardTotal == shardIndex
+				rowIndex++
+				if !match {
+					continue
+				}
 			}
 			if cfg.Resume {
 				done, checkErr := st.IsScanned(ctx, cand.Hostname)
@@ -330,6 +356,26 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 	wg.Wait()
 	close(saveCh)
 	saveWG.Wait()
+	if strings.TrimSpace(cfg.ExportOut) != "" {
+		outFile, createErr := os.Create(filepath.Clean(cfg.ExportOut))
+		if createErr != nil {
+			return fmt.Errorf("create export file %q: %w", cfg.ExportOut, createErr)
+		}
+		writeCtx := ctx
+		if writeCtx.Err() != nil {
+			var cancel context.CancelFunc
+			writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+		}
+		expErr := st.Export(writeCtx, outFile, "jsonl", "")
+		closeErr := outFile.Close()
+		if expErr != nil {
+			return fmt.Errorf("auto-export hits to %q: %w", cfg.ExportOut, expErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close export file %q: %w", cfg.ExportOut, closeErr)
+		}
+	}
 	return firstErr
 }
 

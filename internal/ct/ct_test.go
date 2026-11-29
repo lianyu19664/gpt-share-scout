@@ -3,6 +3,7 @@ package ct
 import (
 	"context"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
 	"net/http"
@@ -393,5 +394,32 @@ func TestParseTileReaderAssignsLocalIndex(t *testing.T) {
 	}
 	if len(entries) != 2 || entries[0].LocalIndex != 0 || entries[1].LocalIndex != 1 {
 		t.Fatalf("unexpected local indices: %+v", entries)
+	}
+}
+
+func TestCertMetadataAndDeepSubdomainPruning(t *testing.T) {
+	t.Parallel()
+	dvCert := &x509.Certificate{DNSNames: []string{"chat.example.com", "example.com"}}
+	if shouldPruneCertificate(dvCert) {
+		t.Fatal("standard DV cert with 2 SANs must not be pruned")
+	}
+	ovCert := &x509.Certificate{
+		Subject:  pkix.Name{Organization: []string{"Example Corp"}},
+		DNSNames: []string{"example.com"},
+	}
+	if !shouldPruneCertificate(ovCert) {
+		t.Fatal("OV/EV cert with Organization must be pruned")
+	}
+	bulkCert := &x509.Certificate{
+		DNSNames: []string{"a1.com", "a2.com", "a3.com", "a4.com", "a5.com", "a6.com", "a7.com", "a8.com", "a9.com", "a10.com", "a11.com"},
+	}
+	if !shouldPruneCertificate(bulkCert) {
+		t.Fatal("bulk hosting cert with >10 SANs must be pruned")
+	}
+	if !isDeepSubdomain("a1b2.prod.us-east-1.corp.com") {
+		t.Fatal("5-label subdomain should be pruned")
+	}
+	if isDeepSubdomain("chat.ai.example.com") {
+		t.Fatal("4-label subdomain must not be pruned")
 	}
 }
