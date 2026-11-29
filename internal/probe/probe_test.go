@@ -78,3 +78,18 @@ func TestProbeSessionFastTruncateWAFAndSafeHeaders(t *testing.T) {
 		t.Fatal("expected cross-apex redirect to fail")
 	}
 }
+
+func TestNewSessionAcceptsProvenanceOrigin(t *testing.T) {
+	client, err := NewClient(Config{AllowLoopback: true})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+	sess, err := client.NewSession(context.Background(), "localhost", "ct")
+	if err != nil {
+		t.Fatalf("NewSession with origin='ct' failed: %v", err)
+	}
+	defer sess.Close()
+	if sess.baseURL.String() != "https://localhost" {
+		t.Fatalf("baseURL = %q, want https://localhost", sess.baseURL.String())
+	}
+}

@@ -156,12 +156,15 @@ type Session struct {
 // NewSession resolves and pins the initial hostname and returns a Fetcher session.
 func (c *Client) NewSession(ctx context.Context, hostname, origin string) (*Session, error) {
 	rawOrigin := strings.TrimSpace(origin)
-	if rawOrigin == "" {
+	if !strings.HasPrefix(rawOrigin, "http://") && !strings.HasPrefix(rawOrigin, "https://") {
 		rawOrigin = "https://" + strings.TrimSpace(hostname)
 	}
 	parsed, err := url.Parse(rawOrigin)
-	if err != nil || parsed.Host == "" {
+	if err != nil {
 		return nil, fmt.Errorf("invalid target origin %q: %w", rawOrigin, err)
+	}
+	if parsed.Host == "" {
+		return nil, fmt.Errorf("invalid target origin %q: empty host", rawOrigin)
 	}
 	host := strings.ToLower(parsed.Hostname())
 	addrs, err := c.resolveHost(ctx, host)
