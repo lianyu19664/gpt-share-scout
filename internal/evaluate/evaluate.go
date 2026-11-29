@@ -17,7 +17,7 @@ import (
 
 // RuleBaseline identifies the active fingerprint baseline verified against
 // jurieo/gpt-share-server:20261127140856.
-const RuleBaseline = "gpt-share-20261127140856-v4"
+const RuleBaseline = "gpt-share-20261127140856-v5"
 
 // Verdict is the final five-state classification for a probed hostname.
 type Verdict string
@@ -57,6 +57,12 @@ type Fetcher interface {
 	Fetch(ctx context.Context, path string, expectJSON bool) (FetchResponse, error)
 }
 
+// JSONPoster is an optional extension implemented by Fetchers that support JSON POST requests
+// (used for Step 6 fleet inspection via /frontend-api/carpage).
+type JSONPoster interface {
+	PostJSON(ctx context.Context, path string, payload []byte) (FetchResponse, error)
+}
+
 // TransientError signals a retryable transport or rate-limit failure.
 type TransientError struct {
 	Kind       FetchKind
@@ -75,18 +81,42 @@ func (e *TransientError) Unwrap() error {
 	return e.Err
 }
 
-// Evidence records structured proof collected across the five evaluation steps.
+// Evidence records structured proof collected across the evaluation state machine,
+// including product authorization, ChatGPT subscription/Pro-tier capabilities,
+// live fleet counts, and an aggregated usage maturity profile.
 type Evidence struct {
-	Baseline          string   `json:"baseline"`
-	BackendVersion    string   `json:"backend_version,omitempty"`
-	Theme             string   `json:"theme,omitempty"`
-	RegistrationOpen  bool     `json:"registration_open,omitempty"`
-	PaymentOpen       bool     `json:"payment_open,omitempty"`
-	PlansAvailable    bool     `json:"plans_available,omitempty"`
-	LoginRequired     bool     `json:"login_required,omitempty"`
-	OfficialStatusHit bool     `json:"official_status_hit,omitempty"`
-	MatchedSignals    []string `json:"matched_signals,omitempty"`
-	HTTPStatusCodes   []int    `json:"http_status_codes,omitempty"`
+	Baseline             string   `json:"baseline"`
+	BackendVersion       string   `json:"backend_version,omitempty"`
+	Theme                string   `json:"theme,omitempty"`
+	SiteName             string   `json:"site_name,omitempty"`
+	RegistrationOpen     bool     `json:"registration_open,omitempty"`
+	PaymentOpen          bool     `json:"payment_open,omitempty"`
+	HasFaka              bool     `json:"has_faka,omitempty"`
+	VoiceEnabled         bool     `json:"voice_enabled,omitempty"`
+	PlansAvailable       bool     `json:"plans_available,omitempty"`
+	LoginRequired        bool     `json:"login_required,omitempty"`
+	OfficialStatusHit    bool     `json:"official_status_hit,omitempty"`
+	HasChatGPT           bool     `json:"has_chatgpt,omitempty"`
+	HasChatGPTPlus       bool     `json:"has_chatgpt_plus,omitempty"`
+	HasChatGPTPro        bool     `json:"has_chatgpt_pro,omitempty"`
+	HasFreeChatGPT       bool     `json:"has_free_chatgpt,omitempty"`
+	ProCarListEnabled    bool     `json:"pro_car_list_enabled,omitempty"`
+	ChatGPTTier          string   `json:"chatgpt_tier,omitempty"`
+	AuthorizedProducts   []string `json:"authorized_products,omitempty"`
+	OAuthProviders       []string `json:"oauth_providers,omitempty"`
+	PlanCount            int      `json:"plan_count,omitempty"`
+	ChatGPTPlanCount     int      `json:"chatgpt_plan_count,omitempty"`
+	ChatGPTPlusPlanCount int      `json:"chatgpt_plus_plan_count,omitempty"`
+	ChatGPTProPlanCount  int      `json:"chatgpt_pro_plan_count,omitempty"`
+	ChatGPTCarTotal      int      `json:"chatgpt_car_total,omitempty"`
+	ChatGPTCarOnline     int      `json:"chatgpt_car_online,omitempty"`
+	ChatGPTProCarCount   int      `json:"chatgpt_pro_car_count,omitempty"`
+	ChatGPTTeamCarCount  int      `json:"chatgpt_team_car_count,omitempty"`
+	ChatGPTPlusCarCount  int      `json:"chatgpt_plus_car_count,omitempty"`
+	UsageLevel           string   `json:"usage_level,omitempty"`
+	UsageScore           int      `json:"usage_score,omitempty"`
+	MatchedSignals       []string `json:"matched_signals,omitempty"`
+	HTTPStatusCodes      []int    `json:"http_status_codes,omitempty"`
 }
 
 // Result is the output of evaluating one candidate hostname.
@@ -248,7 +278,7 @@ func Evaluate(ctx context.Context, fetcher Fetcher, hostname, origin string) (Re
 		return res, nil
 	}
 
-	// Step 5: GET /frontend-api/getSubType (availability / purchase check for confirmed targets).
+	// Step 5: GET /frontend-api/getSubType (availability, ChatGPT Plus/Pro plan & pricing inspection).
 	resp5, err := fetcher.Fetch(ctx, "/frontend-api/getSubType", true)
 	if err == nil && resp5.Kind == KindOK && resp5.StatusCode == 200 {
 		res.Evidence.HTTPStatusCodes = append(res.Evidence.HTTPStatusCodes, resp5.StatusCode)
@@ -257,11 +287,23 @@ func Evaluate(ctx context.Context, fetcher Fetcher, hostname, origin string) (Re
 		}
 	}
 
+	// Step 6: Optional POST /frontend-api/carpage (inspect public/guest ChatGPT fleet for Pro/Team/Plus counts).
+	if poster, ok := fetcher.(JSONPoster); ok {
+		resp6, postErr := poster.PostJSON(ctx, "/frontend-api/carpage", []byte(`{"page":1,"size":200}`))
+		if postErr == nil && resp6.Kind == KindOK && resp6.StatusCode == 200 {
+			res.Evidence.HTTPStatusCodes = append(res.Evidence.HTTPStatusCodes, resp6.StatusCode)
+			if obj, decErr := DecodeStrictJSONObject(resp6.Body); decErr == nil {
+				parseCarpagePayload(obj, &res.Evidence)
+			}
+		}
+	}
+
 	return finalizeConfirmed(res), nil
 }
 
 func finalizeConfirmed(res Result) Result {
-	if res.Evidence.PlansAvailable || res.Evidence.RegistrationOpen || res.Evidence.PaymentOpen {
+	computeUsageProfile(&res.Evidence)
+	if res.Evidence.PlansAvailable || res.Evidence.RegistrationOpen || res.Evidence.PaymentOpen || res.Evidence.HasFaka {
 		res.Verdict = VerdictPublicPurchaseCandidate
 		res.Reason = "confirmed_public_purchase"
 		return res
@@ -391,11 +433,67 @@ func parseConfigPayload(obj map[string]any, ev *Evidence) bool {
 		ev.MatchedSignals = append(ev.MatchedSignals, "api:getConfig:keys")
 		matched = true
 	}
+	if siteName, ok := data["siteName"].(string); ok && strings.TrimSpace(siteName) != "" {
+		ev.SiteName = strings.TrimSpace(siteName)
+	}
 	if asBool(data["isEnableRegister"]) || asBool(data["isEnableMailRegister"]) || asBool(data["isEnabledQuickStart"]) {
 		ev.RegistrationOpen = true
 	}
 	if asBool(data["insiteBuy"]) || asBool(data["isEnabledPay"]) || asBool(data["isEnablePay"]) {
 		ev.PaymentOpen = true
+	}
+	if faka, ok := data["fakaUrl"].(string); ok && strings.TrimSpace(faka) != "" {
+		ev.HasFaka = true
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getConfig:fakaUrl")
+	}
+	if asBool(data["isEnabledVoice"]) {
+		ev.VoiceEnabled = true
+	}
+	if asBool(data["isAuth"]) {
+		ev.HasChatGPT = true
+		ev.AuthorizedProducts = appendUnique(ev.AuthorizedProducts, "chatgpt")
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getConfig:chatgpt_auth")
+	}
+	if asBool(data["isEnableFreeChatgpt"]) {
+		ev.HasFreeChatGPT = true
+		ev.HasChatGPT = true
+	}
+	if asBool(data["isEnabledProCarList"]) {
+		ev.ProCarListEnabled = true
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getConfig:pro_car_list")
+	}
+	productFlags := []struct {
+		key  string
+		name string
+	}{
+		{"isAuthClaude", "claude"},
+		{"isAuthGemini", "gemini"},
+		{"isAuthGrok", "grok"},
+		{"isAuthMidjourney", "midjourney"},
+		{"isAuthImageVideo", "imageVideo"},
+		{"isAuthClaude2api", "claudecode"},
+		{"isAuthCodex", "codex"},
+	}
+	for _, pf := range productFlags {
+		if asBool(data[pf.key]) {
+			ev.AuthorizedProducts = appendUnique(ev.AuthorizedProducts, pf.name)
+		}
+	}
+	oauthFlags := []struct {
+		key  string
+		name string
+	}{
+		{"isEnableWechatLogin", "wechat"},
+		{"isEnabledWechat", "wechat"},
+		{"isEnableGitHubLogin", "github"},
+		{"isEnableGoogleLogin", "google"},
+		{"isEnableQQLogin", "qq"},
+		{"isEnableLinuxDo", "linuxdo"},
+	}
+	for _, of := range oauthFlags {
+		if asBool(data[of.key]) {
+			ev.OAuthProviders = appendUnique(ev.OAuthProviders, of.name)
+		}
 	}
 	return matched
 }
@@ -453,15 +551,246 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 	}
 	if code == -1 {
 		ev.LoginRequired = true
-		ev.MatchedSignals = append(ev.MatchedSignals, "api:getSubType:login_required")
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:login_required")
 		return
 	}
-	if code == 1 {
-		if items, ok := obj["data"].([]any); ok && len(items) > 0 {
-			ev.PlansAvailable = true
-			ev.MatchedSignals = append(ev.MatchedSignals, "api:getSubType:available")
+	if code != 1 {
+		return
+	}
+	items, ok := obj["data"].([]any)
+	if !ok || len(items) == 0 {
+		return
+	}
+	ev.PlansAvailable = true
+	ev.PlanCount = len(items)
+	ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:available")
+
+	for _, rawItem := range items {
+		plan, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		// Skip hidden plans if explicitly marked isShow=0.
+		if isShowVal, hasShow := plan["isShow"]; hasShow && !asBool(isShowVal) {
+			continue
+		}
+		planHasChatGPT := false
+		planHasPlus := false
+		planHasPro := false
+
+		// 1. Parse structured per-service detail array (JSON string or already decoded array).
+		details := parseSubTypeDetail(plan["detail"])
+		if len(details) > 0 {
+			for _, d := range details {
+				svcName := strings.ToLower(strings.TrimSpace(asString(d["name"])))
+				if svcName == "" {
+					continue
+				}
+				if enVal, hasEn := d["isEnable"]; hasEn && !asBool(enVal) {
+					continue
+				}
+				ev.AuthorizedProducts = appendUnique(ev.AuthorizedProducts, svcName)
+				if svcName == "chatgpt" {
+					planHasChatGPT = true
+					if asBool(d["isPlus"]) {
+						planHasPlus = true
+					}
+					// Per jurieo/gpt-share-server schema: isMax on chatgpt denotes ChatGPT Pro.
+					if asBool(d["isMax"]) || asBool(d["isPro"]) {
+						planHasPro = true
+					}
+				}
+			}
+		}
+
+		// 2. Fallback / supplement from top-level subType CSV + top-level isPlus/isMax flags.
+		for _, tok := range strings.Split(asString(plan["subType"]), ",") {
+			svcName := strings.ToLower(strings.TrimSpace(tok))
+			if svcName == "" {
+				continue
+			}
+			ev.AuthorizedProducts = appendUnique(ev.AuthorizedProducts, svcName)
+			if svcName == "chatgpt" {
+				planHasChatGPT = true
+				if asBool(plan["isPlus"]) {
+					planHasPlus = true
+				}
+				if asBool(plan["isMax"]) || asBool(plan["isPro"]) {
+					planHasPro = true
+				}
+			}
+		}
+
+		if planHasChatGPT {
+			ev.HasChatGPT = true
+			ev.ChatGPTPlanCount++
+			ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:chatgpt")
+		}
+		if planHasPlus {
+			ev.HasChatGPTPlus = true
+			ev.ChatGPTPlusPlanCount++
+			ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:chatgpt_plus")
+		}
+		if planHasPro {
+			ev.HasChatGPTPro = true
+			ev.ChatGPTProPlanCount++
+			ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:chatgpt_pro")
 		}
 	}
+}
+
+func parseSubTypeDetail(raw any) []map[string]any {
+	var list []any
+	switch v := raw.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" || !strings.HasPrefix(trimmed, "[") {
+			return nil
+		}
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&list); err != nil {
+			return nil
+		}
+	case []any:
+		list = v
+	default:
+		return nil
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, item := range list {
+		if m, ok := item.(map[string]any); ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func parseCarpagePayload(obj map[string]any, ev *Evidence) {
+	code, hasCode := asInt(obj["code"])
+	if !hasCode || code != 1 {
+		return
+	}
+	data, ok := obj["data"].(map[string]any)
+	if !ok {
+		return
+	}
+	list, _ := data["list"].([]any)
+	total := len(list)
+	if pag, ok := data["pagination"].(map[string]any); ok {
+		if t, ok := asInt(pag["total"]); ok && int(t) > total {
+			total = int(t)
+		}
+	}
+	if total == 0 && len(list) == 0 {
+		return
+	}
+	ev.ChatGPTCarTotal = total
+	ev.HasChatGPT = true
+	ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:carpage:public")
+	for _, rawCar := range list {
+		car, ok := rawCar.(map[string]any)
+		if !ok {
+			continue
+		}
+		if statusVal, hasStatus := car["status"]; !hasStatus || asBool(statusVal) {
+			ev.ChatGPTCarOnline++
+		}
+		if asBool(car["isPro"]) {
+			ev.ChatGPTProCarCount++
+			ev.HasChatGPTPro = true
+		}
+		if asBool(car["isTeam"]) {
+			ev.ChatGPTTeamCarCount++
+		}
+		if asBool(car["isPlus"]) {
+			ev.ChatGPTPlusCarCount++
+			ev.HasChatGPTPlus = true
+		}
+	}
+	if ev.ChatGPTProCarCount > 0 {
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:carpage:chatgpt_pro")
+	}
+}
+
+func computeUsageProfile(ev *Evidence) {
+	// 1. Determine ChatGPT subscription & account tier.
+	switch {
+	case ev.HasChatGPTPro || ev.ChatGPTProCarCount > 0 || (ev.HasChatGPT && ev.ProCarListEnabled):
+		ev.ChatGPTTier = "Pro"
+		ev.HasChatGPT = true
+	case ev.HasChatGPTPlus || ev.ChatGPTPlusCarCount > 0 || ev.ChatGPTTeamCarCount > 0:
+		ev.ChatGPTTier = "Plus"
+		ev.HasChatGPT = true
+	case ev.HasChatGPT || ev.HasFreeChatGPT:
+		ev.ChatGPTTier = "Standard"
+	default:
+		ev.ChatGPTTier = "None"
+	}
+
+	// 2. Compute objective operational maturity / usage score (0..100).
+	score := 0
+	if ev.HasChatGPT {
+		score += 15
+	}
+	if ev.HasChatGPTPlus {
+		score += 10
+	}
+	if ev.HasChatGPTPro || ev.ChatGPTProCarCount > 0 {
+		score += 20
+	} else if ev.ProCarListEnabled {
+		score += 10
+	}
+	if ev.PlanCount >= 3 {
+		score += 15
+	} else if ev.PlanCount >= 1 {
+		score += 8
+	}
+	if ev.PaymentOpen || ev.HasFaka {
+		score += 10
+	}
+	if ev.RegistrationOpen {
+		score += 5
+	}
+	if len(ev.AuthorizedProducts) >= 4 {
+		score += 15
+	} else if len(ev.AuthorizedProducts) >= 2 {
+		score += 8
+	}
+	if len(ev.OAuthProviders) >= 2 {
+		score += 5
+	}
+	if ev.ChatGPTCarTotal >= 10 {
+		score += 5
+	}
+	if score > 100 {
+		score = 100
+	}
+	ev.UsageScore = score
+	switch {
+	case score >= 60:
+		ev.UsageLevel = "High"
+	case score >= 30:
+		ev.UsageLevel = "Medium"
+	default:
+		ev.UsageLevel = "Low"
+	}
+}
+
+func appendUnique(slice []string, item string) []string {
+	for _, existing := range slice {
+		if existing == item {
+			return slice
+		}
+	}
+	return append(slice, item)
+}
+
+func asString(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
 }
 
 // DecodeStrictJSONObject decodes a JSON object while rejecting duplicate keys

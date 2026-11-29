@@ -207,7 +207,16 @@ func (s *Session) Close() {
 }
 
 // Fetch executes one GET request against path within the pinned session.
-func (s *Session) Fetch(ctx context.Context, reqPath string, expectJSON bool) (res evaluate.FetchResponse, retErr error) {
+func (s *Session) Fetch(ctx context.Context, reqPath string, expectJSON bool) (evaluate.FetchResponse, error) {
+	return s.doRequest(ctx, http.MethodGet, reqPath, nil, expectJSON)
+}
+
+// PostJSON executes one JSON POST request against path within the pinned session.
+func (s *Session) PostJSON(ctx context.Context, reqPath string, payload []byte) (evaluate.FetchResponse, error) {
+	return s.doRequest(ctx, http.MethodPost, reqPath, payload, true)
+}
+
+func (s *Session) doRequest(ctx context.Context, method, reqPath string, payload []byte, expectJSON bool) (res evaluate.FetchResponse, retErr error) {
 	select {
 	case s.client.globalSem <- struct{}{}:
 		defer func() { <-s.client.globalSem }()
@@ -222,11 +231,18 @@ func (s *Session) Fetch(ctx context.Context, reqPath string, expectJSON bool) (r
 	reqCtx, cancel := context.WithTimeout(ctx, s.client.cfg.RequestTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL.String(), nil)
+	var bodyReader io.Reader
+	if len(payload) > 0 {
+		bodyReader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, method, targetURL.String(), bodyReader)
 	if err != nil {
 		return evaluate.FetchResponse{Kind: evaluate.KindNetworkError, Reason: "build_request"}, err
 	}
 	req.Header.Set("User-Agent", proberUserAgent)
+	if len(payload) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if expectJSON {
 		req.Header.Set("Accept", "application/json, text/plain, */*")
 	} else {

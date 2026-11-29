@@ -49,6 +49,8 @@ type RecentItem struct {
 	Verdict        string `json:"verdict"`
 	BackendVersion string `json:"backend_version,omitempty"`
 	Theme          string `json:"theme,omitempty"`
+	ChatGPTTier    string `json:"chatgpt_tier,omitempty"`
+	UsageLevel     string `json:"usage_level,omitempty"`
 	Reason         string `json:"reason,omitempty"`
 }
 
@@ -237,6 +239,8 @@ func (t *Tracker) RecordResult(res evaluate.Result) {
 		Verdict:        string(res.Verdict),
 		BackendVersion: res.Evidence.BackendVersion,
 		Theme:          res.Evidence.Theme,
+		ChatGPTTier:    res.Evidence.ChatGPTTier,
+		UsageLevel:     res.Evidence.UsageLevel,
 		Reason:         res.Reason,
 	}
 	t.mu.Lock()

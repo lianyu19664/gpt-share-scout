@@ -228,3 +228,142 @@ func TestEvaluateTransientRateLimitReturnsTransientError(t *testing.T) {
 		t.Fatalf("expected TransientError with 10s RetryAfter, got %v", err)
 	}
 }
+
+type mockPosterFetcher struct {
+	mockFetcher
+	postResponses map[string]FetchResponse
+}
+
+func (m *mockPosterFetcher) PostJSON(_ context.Context, path string, _ []byte) (FetchResponse, error) {
+	m.calls = append(m.calls, "POST "+path)
+	if resp, ok := m.postResponses[path]; ok {
+		return resp, nil
+	}
+	return FetchResponse{StatusCode: 404, Kind: KindOK, Body: []byte("not found")}, nil
+}
+
+func TestEvaluateChatGPTProAndUsageProfile(t *testing.T) {
+	f := &mockPosterFetcher{
+		mockFetcher: mockFetcher{
+			responses: map[string]FetchResponse{
+				"/frontend-api/getConfig": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":{"backendVersion":"20261127140856","siteName":"ProShare","isAuth":true,"isEnabledProCarList":true,"isAuthClaude":true,"isAuthGemini":true,"isAuthGrok":true,"insiteBuy":true,"isEnableRegister":true,"isEnableWechatLogin":true,"isEnableGitHubLogin":true}}`),
+				},
+				"/frontend-api/getLoginConfig": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":{"theme":"/laike/","siteLogo":"/laike/logo.svg","isEnabledWechat":true}}`),
+				},
+				"/frontend-api/getOfficialStatus": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":{"chatgptStatus":"正常运行","claudeStatus":"正常运行","claudeCodeStatus":"正常运行","grokStatus":"正常运行"}}`),
+				},
+				"/frontend-api/getSubType": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":[{"id":1,"name":"Plus月卡","subType":"chatgpt","isShow":1,"detail":"[{\"name\":\"chatgpt\",\"isPlus\":1,\"isMax\":0,\"isEnable\":1}]"},{"id":2,"name":"Pro至尊卡","subType":"chatgpt,claude","isShow":1,"detail":"[{\"name\":\"chatgpt\",\"isPlus\":1,\"isMax\":1,\"isEnable\":1},{\"name\":\"claude\",\"isPlus\":1,\"isMax\":1,\"isEnable\":1}]"},{"id":3,"name":"Claude卡","subType":"claude","isShow":1,"detail":"[{\"name\":\"claude\",\"isPlus\":1,\"isMax\":0,\"isEnable\":1}]"}]}`),
+				},
+			},
+		},
+		postResponses: map[string]FetchResponse{
+			"/frontend-api/carpage": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"pagination":{"total":12},"list":[{"carID":"pro1","isPro":1,"isPlus":1,"status":1},{"carID":"plus1","isPro":0,"isPlus":1,"isTeam":1,"status":1},{"carID":"off1","isPro":0,"isPlus":1,"status":0}]}}`),
+			},
+		},
+	}
+
+	res, err := Evaluate(context.Background(), f, "pro.example.ai", "ct")
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+	if res.Verdict != VerdictPublicPurchaseCandidate {
+		t.Fatalf("verdict = %s, want PublicPurchaseCandidate", res.Verdict)
+	}
+	ev := res.Evidence
+	if !ev.HasChatGPT || !ev.HasChatGPTPlus || !ev.HasChatGPTPro {
+		t.Fatalf("expected ChatGPT + Plus + Pro true, got %+v", ev)
+	}
+	if ev.ChatGPTTier != "Pro" {
+		t.Fatalf("ChatGPTTier = %q, want Pro", ev.ChatGPTTier)
+	}
+	if ev.ChatGPTPlanCount != 2 || ev.ChatGPTProPlanCount != 1 || ev.ChatGPTPlusPlanCount != 2 {
+		t.Fatalf("unexpected plan counts: total=%d plus=%d pro=%d", ev.ChatGPTPlanCount, ev.ChatGPTPlusPlanCount, ev.ChatGPTProPlanCount)
+	}
+	if ev.ChatGPTCarTotal != 12 || ev.ChatGPTCarOnline != 2 || ev.ChatGPTProCarCount != 1 || ev.ChatGPTTeamCarCount != 1 {
+		t.Fatalf("unexpected car counts: %+v", ev)
+	}
+	if ev.UsageLevel != "High" || ev.UsageScore < 60 {
+		t.Fatalf("expected High usage level, got %s (%d)", ev.UsageLevel, ev.UsageScore)
+	}
+}
+
+func TestEvaluateChatGPTPlusOnlyAndClaudeOnly(t *testing.T) {
+	plusOnly := &mockFetcher{
+		responses: map[string]FetchResponse{
+			"/frontend-api/getConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"backendVersion":"20261127140856","isAuth":true,"isEnabledProCarList":false,"insiteBuy":true}}`),
+			},
+			"/frontend-api/getLoginConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"theme":"/pastel/","siteLogo":"/logo.svg","isEnabledWechat":false}}`),
+			},
+			"/frontend-api/getOfficialStatus": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"chatgptStatus":"正常运行","claudeStatus":"正常运行","claudeCodeStatus":"正常运行","grokStatus":"正常运行"}}`),
+			},
+			"/frontend-api/getSubType": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":[{"id":1,"name":"Plus月卡","subType":"chatgpt","detail":"[{\"name\":\"chatgpt\",\"isPlus\":1,\"isMax\":0}]"}]}`),
+			},
+		},
+	}
+	resPlus, err := Evaluate(context.Background(), plusOnly, "plus.example.ai", "ct")
+	if err != nil {
+		t.Fatalf("Evaluate plusOnly failed: %v", err)
+	}
+	if resPlus.Evidence.ChatGPTTier != "Plus" || resPlus.Evidence.HasChatGPTPro {
+		t.Fatalf("expected Plus-only tier, got tier=%q hasPro=%v", resPlus.Evidence.ChatGPTTier, resPlus.Evidence.HasChatGPTPro)
+	}
+
+	claudeOnly := &mockFetcher{
+		responses: map[string]FetchResponse{
+			"/frontend-api/getConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"backendVersion":"20261127140856","isAuth":false,"isAuthClaude":true,"insiteBuy":true}}`),
+			},
+			"/frontend-api/getLoginConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"theme":"/pastel/","siteLogo":"/logo.svg","isEnabledWechat":false}}`),
+			},
+			"/frontend-api/getOfficialStatus": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"chatgptStatus":"正常运行","claudeStatus":"正常运行","claudeCodeStatus":"正常运行","grokStatus":"正常运行"}}`),
+			},
+			"/frontend-api/getSubType": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":[{"id":1,"name":"Claude Pro","subType":"claude","detail":"[{\"name\":\"claude\",\"isPlus\":1,\"isMax\":1}]"}]}`),
+			},
+		},
+	}
+	resClaude, err := Evaluate(context.Background(), claudeOnly, "claude.example.ai", "ct")
+	if err != nil {
+		t.Fatalf("Evaluate claudeOnly failed: %v", err)
+	}
+	if resClaude.Evidence.HasChatGPT || resClaude.Evidence.ChatGPTTier != "None" {
+		t.Fatalf("expected no ChatGPT, got has=%v tier=%q", resClaude.Evidence.HasChatGPT, resClaude.Evidence.ChatGPTTier)
+	}
+}

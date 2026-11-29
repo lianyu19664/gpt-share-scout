@@ -384,7 +384,7 @@ FROM results ORDER BY verdict ASC, hostname ASC;`)
 	var csvWriter *csv.Writer
 	if format == "csv" {
 		csvWriter = csv.NewWriter(w)
-		if err := csvWriter.Write([]string{"hostname", "origin", "verdict", "reason", "backend_version", "theme", "updated_at"}); err != nil {
+		if err := csvWriter.Write([]string{"hostname", "origin", "verdict", "chatgpt_tier", "usage_level", "usage_score", "plan_count", "authorized_products", "reason", "backend_version", "theme", "updated_at"}); err != nil {
 			return fmt.Errorf("write csv header: %w", err)
 		}
 	}
@@ -396,7 +396,14 @@ FROM results ORDER BY verdict ASC, hostname ASC;`)
 			return fmt.Errorf("scan export row: %w", err)
 		}
 		if format == "csv" {
-			if err := csvWriter.Write([]string{rec.Hostname, rec.Origin, rec.Verdict, rec.Reason, rec.BackendVersion, rec.Theme, rec.UpdatedAt}); err != nil {
+			var ev evaluate.Evidence
+			_ = json.Unmarshal([]byte(rec.EvidenceJSON), &ev)
+			if err := csvWriter.Write([]string{
+				rec.Hostname, rec.Origin, rec.Verdict,
+				ev.ChatGPTTier, ev.UsageLevel, fmt.Sprintf("%d", ev.UsageScore),
+				fmt.Sprintf("%d", ev.PlanCount), strings.Join(ev.AuthorizedProducts, ";"),
+				rec.Reason, rec.BackendVersion, rec.Theme, rec.UpdatedAt,
+			}); err != nil {
 				return fmt.Errorf("write csv row: %w", err)
 			}
 			continue

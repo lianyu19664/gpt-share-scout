@@ -136,10 +136,10 @@
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>时间</th><th>域名</th><th>状态</th><th>版本 / 主题</th><th>原因</th></tr>
+              <tr><th>时间</th><th>域名</th><th>状态</th><th>ChatGPT等级 / 活跃度</th><th>版本 / 主题</th><th>原因</th></tr>
             </thead>
             <tbody id="recentBody">
-              <tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无记录，点击左侧“开始探测”启动任务</td></tr>
+              <tr><td colspan="6" style="color:var(--muted);text-align:center;">暂无记录，点击左侧“开始探测”启动任务</td></tr>
             </tbody>
           </table>
         </div>
@@ -193,13 +193,13 @@
     function renderTable() {
       const tbody = document.getElementById('recentBody');
       if (!latestState || !latestState.recent || latestState.recent.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted);text-align:center;">暂无非 Unknown 记录</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);text-align:center;">暂无非 Unknown 记录</td></tr>';
         return;
       }
       const filter = document.getElementById('tblFilter').value;
       const rows = latestState.recent.filter(r => !filter || r.verdict === filter);
       if (rows.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted);text-align:center;">当前筛选条件下暂无记录</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted);text-align:center;">当前筛选条件下暂无记录</td></tr>';
         return;
       }
       tbody.innerHTML = rows.map(r => `
@@ -207,6 +207,7 @@
           <td style="color:var(--muted);white-space:nowrap;">${esc(r.time)}</td>
           <td>${esc(r.hostname)}</td>
           <td><span class="pill p-${esc(r.verdict)}">${esc(r.verdict)}</span></td>
+          <td>${esc([r.chatgpt_tier, r.usage_level].filter(Boolean).join(' / ') || '-')}</td>
           <td>${esc([r.backend_version, r.theme].filter(Boolean).join(' / ') || '-')}</td>
           <td style="color:var(--muted);">${esc(r.reason)}</td>
         </tr>
