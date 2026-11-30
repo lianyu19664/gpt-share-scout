@@ -11,13 +11,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 )
 
 // RuleBaseline identifies the active fingerprint baseline verified against
 // jurieo/gpt-share-server:20261127140856.
-const RuleBaseline = "gpt-share-20261127140856-v7"
+const RuleBaseline = "gpt-share-20261127140856-v8"
 
 // Verdict is the final five-state classification for a probed hostname.
 type Verdict string
@@ -61,6 +62,12 @@ type Fetcher interface {
 // (used for Step 6 fleet inspection via /frontend-api/carpage).
 type JSONPoster interface {
 	PostJSON(ctx context.Context, path string, payload []byte) (FetchResponse, error)
+}
+
+// OriginIPProvider is an optional extension returning the non-CDN origin IP
+// for same-backend clustering.
+type OriginIPProvider interface {
+	NonCDNOriginIP() string
 }
 
 // TransientError signals a retryable transport or rate-limit failure.
@@ -141,6 +148,14 @@ type Evidence struct {
 	ChatGPTDeepResearchCars int      `json:"chatgpt_deep_research_cars,omitempty"`
 	ChatGPTImageGenCars     int      `json:"chatgpt_image_gen_cars,omitempty"`
 	ChatGPTCodexUsageCars   int      `json:"chatgpt_codex_usage_cars,omitempty"`
+	IsProxy                 bool     `json:"is_proxy,omitempty"`
+	OriginIP                string   `json:"origin_ip,omitempty"`
+	TurnstileSiteKey        string   `json:"turnstile_site_key,omitempty"`
+	FakaURL                 string   `json:"faka_url,omitempty"`
+	CustomLogoURL           string   `json:"custom_logo_url,omitempty"`
+	NoticeHash              string   `json:"notice_hash,omitempty"`
+	PlanSetHash             string   `json:"plan_set_hash,omitempty"`
+	CarPoolHash             string   `json:"car_pool_hash,omitempty"`
 	UsageLevel              string   `json:"usage_level,omitempty"`
 	UsageScore              int      `json:"usage_score,omitempty"`
 	MatchedSignals          []string `json:"matched_signals,omitempty"`
@@ -335,6 +350,9 @@ func Evaluate(ctx context.Context, fetcher Fetcher, hostname, origin string) (Re
 		}
 	}
 
+	if ipProv, ok := fetcher.(OriginIPProvider); ok {
+		res.Evidence.OriginIP = strings.TrimSpace(ipProv.NonCDNOriginIP())
+	}
 	return finalizeConfirmed(res), nil
 }
 
@@ -481,7 +499,20 @@ func parseConfigPayload(obj map[string]any, ev *Evidence) bool {
 	}
 	if faka, ok := data["fakaUrl"].(string); ok && strings.TrimSpace(faka) != "" {
 		ev.HasFaka = true
+		ev.FakaURL = strings.TrimSpace(faka)
 		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getConfig:fakaUrl")
+	}
+	if asBool(data["isProxy"]) {
+		ev.IsProxy = true
+	}
+	if tsk := strings.TrimSpace(asString(data["turnstileSiteKey"])); tsk != "" {
+		ev.TurnstileSiteKey = tsk
+	}
+	if logo := normalizeCustomLogo(asString(data["siteLogo"])); logo != "" {
+		ev.CustomLogoURL = logo
+	}
+	if nh := computeNoticeHash(data); nh != "" {
+		ev.NoticeHash = nh
 	}
 	if asBool(data["isEnabledVoice"]) {
 		ev.VoiceEnabled = true
@@ -583,6 +614,16 @@ func parseLoginConfigPayload(obj map[string]any, ev *Evidence) bool {
 	if asBool(data["isEnableRegister"]) || asBool(data["isEnableMailRegister"]) || asBool(data["isEnabledQuickStart"]) {
 		ev.RegistrationOpen = true
 	}
+	if ev.TurnstileSiteKey == "" {
+		if tsk := strings.TrimSpace(asString(data["turnstileSiteKey"])); tsk != "" {
+			ev.TurnstileSiteKey = tsk
+		}
+	}
+	if ev.CustomLogoURL == "" {
+		if logo := normalizeCustomLogo(asString(data["siteLogo"])); logo != "" {
+			ev.CustomLogoURL = logo
+		}
+	}
 	return matched
 }
 
@@ -629,6 +670,7 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 	ev.PlansAvailable = true
 	ev.PlanCount = len(items)
 	ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:available")
+	planSigs := make([]string, 0, len(items))
 
 	for _, rawItem := range items {
 		plan, ok := rawItem.(map[string]any)
@@ -741,6 +783,14 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 				}
 			}
 		}
+		planID, _ := asInt(plan["id"])
+		planSigs = append(planSigs, fmt.Sprintf("%d|%s|%.2f|%d|%s",
+			planID, strings.TrimSpace(asString(plan["name"])), price, validDays, strings.TrimSpace(asString(plan["subType"]))))
+	}
+	if len(planSigs) > 0 {
+		sort.Strings(planSigs)
+		ev.PlanSetHash = sha256Hex([]byte(strings.Join(planSigs, "
+")))[:16]
 	}
 }
 
@@ -800,10 +850,14 @@ func parseCarpagePayload(obj map[string]any, ev *Evidence, isPublicFleet bool) {
 	ev.ChatGPTCarTotal = total
 	ev.HasChatGPT = true
 	ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:carpage:public")
+	carIDs := make([]string, 0, len(list))
 	for _, rawCar := range list {
 		car, ok := rawCar.(map[string]any)
 		if !ok {
 			continue
+		}
+		if cid := strings.TrimSpace(asString(car["carID"])); cid != "" {
+			carIDs = append(carIDs, cid)
 		}
 		online := true
 		if statusVal, hasStatus := car["status"]; hasStatus && !asBool(statusVal) {
@@ -874,6 +928,38 @@ func parseCarpagePayload(obj map[string]any, ev *Evidence, isPublicFleet bool) {
 	if ev.ChatGPTCodexUsageCars > 0 {
 		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:carpage:codex_usage")
 	}
+	if len(carIDs) > 0 {
+		sort.Strings(carIDs)
+		ev.CarPoolHash = sha256Hex([]byte(strings.Join(carIDs, ",")))[:16]
+	}
+}
+
+func normalizeCustomLogo(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	switch lower {
+	case "/laike/logo.svg", "/pastel/logo.svg", "/logo.svg", "/favicon.ico", "logo.svg":
+		return ""
+	}
+	return s
+}
+
+func computeNoticeHash(data map[string]any) string {
+	var parts []string
+	for _, key := range []string{"chatgptNotice", "systemNotice", "loginNotice"} {
+		if v := strings.TrimSpace(asString(data[key])); v != "" {
+			parts = append(parts, key+"="+v)
+		}
+	}
+	joined := strings.Join(parts, "
+")
+	if len([]rune(joined)) < 20 {
+		return ""
+	}
+	return sha256Hex([]byte(joined))[:16]
 }
 
 func isCarInCooldown(car map[string]any) bool {

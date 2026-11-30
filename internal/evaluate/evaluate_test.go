@@ -515,3 +515,61 @@ func TestEvaluateProDailyPriceLeq45Days(t *testing.T) {
 		t.Fatalf("expected Pro daily price 3.0 from 30d plan (ignoring 9999d), got %v (%dd)", ev.ChatGPTProDailyPrice, ev.ChatGPTProDailyPlanDays)
 	}
 }
+
+type mockOriginIPFetcher struct {
+	mockPosterFetcher
+	originIP string
+}
+
+func (m *mockOriginIPFetcher) NonCDNOriginIP() string { return m.originIP }
+
+func TestEvaluateSameBackendFingerprints(t *testing.T) {
+	f := &mockOriginIPFetcher{
+		mockPosterFetcher: mockPosterFetcher{
+			mockFetcher: mockFetcher{
+				responses: map[string]FetchResponse{
+					"/frontend-api/getConfig": {
+						StatusCode: 200,
+						Kind:       KindOK,
+						Body:       []byte(`{"code":1,"data":{"backendVersion":"20261127140856","isAuth":true,"isProxy":true,"turnstileSiteKey":"0x4AAAAAAA_TESTKEY","fakaUrl":"https://shop.example.com/buy","siteLogo":"https://oss.example.com/brand/logo.png","chatgptNotice":"欢迎加入官方交流群 123456789 获取最新镜像地址","insiteBuy":true}}`),
+					},
+					"/frontend-api/getLoginConfig": {
+						StatusCode: 200,
+						Kind:       KindOK,
+						Body:       []byte(`{"code":1,"data":{"theme":"/laike/","siteLogo":"/laike/logo.svg","isEnabledWechat":false}}`),
+					},
+					"/frontend-api/getOfficialStatus": {
+						StatusCode: 200,
+						Kind:       KindOK,
+						Body:       []byte(`{"code":1,"data":{"chatgptStatus":"正常运行","claudeStatus":"正常运行","claudeCodeStatus":"正常运行","grokStatus":"正常运行"}}`),
+					},
+					"/frontend-api/getSubType": {
+						StatusCode: 200,
+						Kind:       KindOK,
+						Body:       []byte(`{"code":1,"data":[{"id":1,"name":"Pro月卡","money":80,"validDays":30,"subType":"chatgpt","detail":"[{\"name\":\"chatgpt\",\"isPlus\":1,\"isMax\":1}]"}]}`),
+					},
+				},
+			},
+			postResponses: map[string]FetchResponse{
+				"/frontend-api/carpage": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":{"pagination":{"total":2},"list":[{"carID":"car_b","isPro":1,"status":1},{"carID":"car_a","isPlus":1,"status":1}]}}`),
+				},
+			},
+		},
+		originIP: "43.132.10.20",
+	}
+
+	res, err := Evaluate(context.Background(), f, "mirror1.example.ai", "ct")
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+	ev := res.Evidence
+	if !ev.IsProxy || ev.OriginIP != "43.132.10.20" || ev.TurnstileSiteKey != "0x4AAAAAAA_TESTKEY" || ev.FakaURL != "https://shop.example.com/buy" {
+		t.Fatalf("missing backend attribution fields: %+v", ev)
+	}
+	if ev.CustomLogoURL != "https://oss.example.com/brand/logo.png" || ev.NoticeHash == "" || ev.PlanSetHash == "" || ev.CarPoolHash == "" {
+		t.Fatalf("missing hashes/logo: logo=%q notice=%q plan=%q car=%q", ev.CustomLogoURL, ev.NoticeHash, ev.PlanSetHash, ev.CarPoolHash)
+	}
+}

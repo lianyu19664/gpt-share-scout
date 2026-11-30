@@ -172,9 +172,9 @@ gpt-share-scout/
   4. **全链路 Out-of-Core 与跨环境洁净**：大数据处理禁止全量载入 Go 内存；调用 DuckDB 子进程剔除 `CODEX_CI`；代码与脚本不硬编码 `.local/` 路径。
 
 * **本地验收入口**：提交前运行 `make verify`（格式化、静态检查、竞态单测与双平台静态构建）与 `bash scripts/e2e_local.sh`。
-## 6. 架构演进与当前生产基线（v0.7.0 ～ v0.9.3）
+## 6. 架构演进与当前生产基线（v0.7.0 ～ v0.9.4）
 
-> 本节同步自 `v0.7.0` ～ `v0.9.3` 的实测架构演进，覆盖前文早期设计中已变更的环节（以本节为当前生产真相）。
+> 本节同步自 `v0.7.0` ～ `v0.9.4` 的实测架构演进，覆盖前文早期设计中已变更的环节（以本节为当前生产真相）。
 
 ### 6.1 云端瘦身与 16 分卷直出（`v0.7.0` ～ `v0.8.0`）
 - **移除云端 DNS 探活**：鉴于公网 DNS 存活率高达 ~90% 且云端高并发查询易受限流，`cmd/harvester` 已移除云端 DNS 探活，直接由 DuckDB 按 Apex 16 路并行单遍去重并发布 16 个加密分卷（`harvest_<id>_part_00..15.jsonl.zst.enc`，每卷 ~521 MiB < GitHub Release 2 GiB 上限），同时原子推进 `state-latest` 增量水位。
@@ -189,7 +189,7 @@ gpt-share-scout/
 - **可选关键词白名单（`internal/probe/keywords.go`）**：`--keyword-filter` 默认留空执行**全量扫描**（完整保留）；填 `ai` 启用内置 55 高频子串 + 6 边界短词（`ai`/`oai`/`xai`/`chat`/`bot`/`poe`）AI 共享站白名单，亦支持逗号分隔自定义词表。
 - **轻量预筛打包（`prober filter` + `.github/workflows/filter-pack.yml`）**：可在云端将 8.14 GiB 全量分卷流式过滤为约 167.5 MiB 的单个加密包（如 `filter-ai-46151799062`），便于本地下载。
 
-### 6.3 六步深度评估与 ChatGPT 增强特征（`v0.9.0` ～ `v0.9.3`，基线 `gpt-share-20261127140856-v7`）
+### 6.3 六步深度评估与 ChatGPT 增强特征（`v0.9.0` ～ `v0.9.4`，基线 `gpt-share-20261127140856-v8`）
 基于 `jurieo/gpt-share-server:20261127140856` 镜像逆向，在原五步状态机基础上扩展为六步深度画像：
 1. **`GET /frontend-api/getConfig`**：新增提取 `siteName`、`isAuth`（ChatGPT 开通）、`isEnableFreeChatgpt`（免费公共池）、`isEnabledProCarList`（Pro/Team 车队开关）、`isEnableChatgptWork`、`isAuthCodex`/`codexClientUrl`、`isBuyCrossChat`（跨车同步）、`isChatGptFileBackup`（文件云备份）、`isEnabledVoice`（实时语音）、`isShowChatgptUsage`、`isEnabledChatBuySub`、`fakaUrl`、多产品授权矩阵（Claude/Gemini/Grok/Midjourney/ImageVideo/ClaudeCode/Codex）与 OAuth 登录渠道。
 2. **`GET /frontend-api/getOfficialStatus`**：同步记录 `chatgptStatus`（`正常运行`/`部分故障`/`故障`）。
@@ -197,3 +197,4 @@ gpt-share-scout/
 4. **新增 Step 6：`POST /frontend-api/carpage`（及 `?isPublicFleet=1`）**：通过 `Session.PostJSON` 探测公开车队，统计总车数、在线车数、无冷却立即可用车数（排除 `clears_in`/`team_clears_in`/`clears_in_usage`）、活跃繁忙车数（`desc`/`color`/`dayUsedNums`/`count`）、Pro/Team/Plus/Work 车数、免费公共车数，以及单车 `usage` 内的 **Deep Research**、**生图** 与 **Codex** 实时余量车数。
 5. **严格去假 Pro 与分价核算（`v0.9.2`）**：`isEnabledProCarList` 仅作为 UI 开关备注（`pro_evidence=switch_only`），**不再单独判为 Pro**；仅当存在实测在线无冷却 Pro 车（`chatgpt_pro_car_online > 0`，并同步记录带真实 `usage` 对象的 `chatgpt_pro_car_with_usage` 以区分虚拟充数车）或公开 Pro 套餐（`isMax=1`）时才评定为 `Pro`（标注 `car+plan` / `car_online` / `plan`），同时将 Plus 最低价/天数与 Pro 最低价/天数/≤45天最低折合天价（仅统计 `1 <= validDays <= 45` 的短期 Pro 套餐，排除 >45 天长周期与永久卡）彻底拆开统计。
 6. **自动分级与使用程度评分**：输出 `chatgpt_tier`（`Pro` / `ProOffline` / `Plus` / `Standard` / `None`）、`pro_evidence` 及综合活跃度 `usage_score`（0～100）/ `usage_level`（`High` / `Medium` / `Low`），并同步展示于本地 Web UI 与 CSV 导出。
+7. **同后端归因与多域名聚类指纹（`v0.9.4`）**：自动提取 `car_pool_hash`（排序后的 `carID` 集合哈希）、`plan_set_hash`（套餐库签名哈希）、`turnstile_site_key`、`faka_url`、`custom_logo_url`、`notice_hash`（公告文本哈希）、非 CDN `origin_ip` 与 `is_proxy`（分销代理标记），支持跨域名/跨 Cloudflare 自动聚类同源后端。

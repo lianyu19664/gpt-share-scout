@@ -206,6 +206,21 @@ func (s *Session) Close() {
 	}
 }
 
+// NonCDNOriginIP returns the primary pinned IP if it is not a known shared CDN range.
+func (s *Session) NonCDNOriginIP() string {
+	if s == nil || s.baseURL == nil {
+		return ""
+	}
+	host := strings.ToLower(s.baseURL.Hostname())
+	s.mu.RLock()
+	addrs := s.pinned[host]
+	s.mu.RUnlock()
+	if len(addrs) == 0 || s.client.IsCDNAddress(addrs[0]) {
+		return ""
+	}
+	return addrs[0].String()
+}
+
 // Fetch executes one GET request against path within the pinned session.
 func (s *Session) Fetch(ctx context.Context, reqPath string, expectJSON bool) (evaluate.FetchResponse, error) {
 	return s.doRequest(ctx, http.MethodGet, reqPath, nil, expectJSON)
