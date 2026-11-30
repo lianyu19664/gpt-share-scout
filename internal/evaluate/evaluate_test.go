@@ -426,3 +426,54 @@ func TestEvaluateChatGPTDeepFeaturesV091(t *testing.T) {
 		t.Fatalf("unexpected usage capability cars: dr=%d ig=%d codex=%d", ev.ChatGPTDeepResearchCars, ev.ChatGPTImageGenCars, ev.ChatGPTCodexUsageCars)
 	}
 }
+
+func TestEvaluateSwitchOnlyNotFalsePro(t *testing.T) {
+	f := &mockPosterFetcher{
+		mockFetcher: mockFetcher{
+			responses: map[string]FetchResponse{
+				"/frontend-api/getConfig": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":{"backendVersion":"20261127140856","isAuth":true,"isEnabledProCarList":true,"insiteBuy":true}}`),
+				},
+				"/frontend-api/getLoginConfig": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":{"theme":"/laike/","siteLogo":"/laike/logo.svg","isEnabledWechat":false}}`),
+				},
+				"/frontend-api/getOfficialStatus": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":{"chatgptStatus":"正常运行","claudeStatus":"正常运行","claudeCodeStatus":"正常运行","grokStatus":"正常运行"}}`),
+				},
+				"/frontend-api/getSubType": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":[{"id":1,"name":"Plus体验卡","money":10,"validDays":7,"subType":"chatgpt","detail":"[{\"name\":\"chatgpt\",\"isPlus\":1,\"isMax\":0}]"}]}`),
+				},
+			},
+		},
+		postResponses: map[string]FetchResponse{
+			"/frontend-api/carpage": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"pagination":{"total":2},"list":[{"carID":"p1","isPro":0,"isPlus":1,"status":1},{"carID":"p2","isPro":0,"isPlus":1,"status":1}]}}`),
+			},
+		},
+	}
+
+	res, err := Evaluate(context.Background(), f, "plus-with-switch.example.ai", "ct")
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+	ev := res.Evidence
+	if ev.ChatGPTTier != "Plus" {
+		t.Fatalf("ChatGPTTier = %q, want Plus (must not false-promote switch-only to Pro)", ev.ChatGPTTier)
+	}
+	if ev.ProEvidence != "switch_only" {
+		t.Fatalf("ProEvidence = %q, want switch_only", ev.ProEvidence)
+	}
+	if ev.ChatGPTPlusMinPrice != 10 || ev.ChatGPTPlusMinDays != 7 || ev.ChatGPTProMinPrice != 0 {
+		t.Fatalf("unexpected pricing split: plus=%v/%dd pro=%v", ev.ChatGPTPlusMinPrice, ev.ChatGPTPlusMinDays, ev.ChatGPTProMinPrice)
+	}
+}

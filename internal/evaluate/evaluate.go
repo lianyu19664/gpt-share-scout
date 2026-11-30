@@ -17,7 +17,7 @@ import (
 
 // RuleBaseline identifies the active fingerprint baseline verified against
 // jurieo/gpt-share-server:20261127140856.
-const RuleBaseline = "gpt-share-20261127140856-v6"
+const RuleBaseline = "gpt-share-20261127140856-v7"
 
 // Verdict is the final five-state classification for a probed hostname.
 type Verdict string
@@ -102,6 +102,7 @@ type Evidence struct {
 	HasFreeChatGPT          bool     `json:"has_free_chatgpt,omitempty"`
 	ProCarListEnabled       bool     `json:"pro_car_list_enabled,omitempty"`
 	ChatGPTTier             string   `json:"chatgpt_tier,omitempty"`
+	ProEvidence             string   `json:"pro_evidence,omitempty"`
 	AuthorizedProducts      []string `json:"authorized_products,omitempty"`
 	OAuthProviders          []string `json:"oauth_providers,omitempty"`
 	PlanCount               int      `json:"plan_count,omitempty"`
@@ -118,7 +119,11 @@ type Evidence struct {
 	ChatGPTCustomGroupNames []string `json:"chatgpt_custom_group_names,omitempty"`
 	ChatGPTAPIIncluded      bool     `json:"chatgpt_api_included,omitempty"`
 	ChatGPTMinPrice         float64  `json:"chatgpt_min_price,omitempty"`
+	ChatGPTPlusMinPrice     float64  `json:"chatgpt_plus_min_price,omitempty"`
+	ChatGPTPlusMinDays      int      `json:"chatgpt_plus_min_days,omitempty"`
 	ChatGPTProMinPrice      float64  `json:"chatgpt_pro_min_price,omitempty"`
+	ChatGPTProMinDays       int      `json:"chatgpt_pro_min_days,omitempty"`
+	ChatGPTProMonthlyPrice  float64  `json:"chatgpt_pro_monthly_price,omitempty"`
 	ChatGPTBillingTypes     []string `json:"chatgpt_billing_types,omitempty"`
 	ChatGPTQuotaSummary     string   `json:"chatgpt_quota_summary,omitempty"`
 	ChatGPTCarTotal         int      `json:"chatgpt_car_total,omitempty"`
@@ -126,6 +131,8 @@ type Evidence struct {
 	ChatGPTCarReady         int      `json:"chatgpt_car_ready,omitempty"`
 	ChatGPTCarBusy          int      `json:"chatgpt_car_busy,omitempty"`
 	ChatGPTProCarCount      int      `json:"chatgpt_pro_car_count,omitempty"`
+	ChatGPTProCarOnline     int      `json:"chatgpt_pro_car_online,omitempty"`
+	ChatGPTProCarWithUsage  int      `json:"chatgpt_pro_car_with_usage,omitempty"`
 	ChatGPTTeamCarCount     int      `json:"chatgpt_team_car_count,omitempty"`
 	ChatGPTPlusCarCount     int      `json:"chatgpt_plus_car_count,omitempty"`
 	ChatGPTWorkCarCount     int      `json:"chatgpt_work_car_count,omitempty"`
@@ -691,6 +698,7 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 		}
 
 		price, hasPrice := asFloat(plan["money"])
+		validDays, _ := asInt(plan["validDays"])
 		if planHasChatGPT {
 			ev.HasChatGPT = true
 			ev.ChatGPTPlanCount++
@@ -707,13 +715,26 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 			ev.HasChatGPTPlus = true
 			ev.ChatGPTPlusPlanCount++
 			ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:chatgpt_plus")
+			if !planHasPro && hasPrice && price > 0 && (ev.ChatGPTPlusMinPrice == 0 || price < ev.ChatGPTPlusMinPrice) {
+				ev.ChatGPTPlusMinPrice = price
+				ev.ChatGPTPlusMinDays = int(validDays)
+			}
 		}
 		if planHasPro {
 			ev.HasChatGPTPro = true
 			ev.ChatGPTProPlanCount++
 			ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:chatgpt_pro")
-			if hasPrice && price > 0 && (ev.ChatGPTProMinPrice == 0 || price < ev.ChatGPTProMinPrice) {
-				ev.ChatGPTProMinPrice = price
+			if hasPrice && price > 0 {
+				if ev.ChatGPTProMinPrice == 0 || price < ev.ChatGPTProMinPrice {
+					ev.ChatGPTProMinPrice = price
+					ev.ChatGPTProMinDays = int(validDays)
+				}
+				if validDays > 0 {
+					monthly := price / float64(validDays) * 30.0
+					if ev.ChatGPTProMonthlyPrice == 0 || monthly < ev.ChatGPTProMonthlyPrice {
+						ev.ChatGPTProMonthlyPrice = monthly
+					}
+				}
 			}
 		}
 	}
@@ -801,7 +822,13 @@ func parseCarpagePayload(obj map[string]any, ev *Evidence, isPublicFleet bool) {
 		}
 		if asBool(car["isPro"]) || asBool(car["isChatgptPro"]) {
 			ev.ChatGPTProCarCount++
-			ev.HasChatGPTPro = true
+			if online && !isCarInCooldown(car) {
+				ev.ChatGPTProCarOnline++
+				ev.HasChatGPTPro = true
+			}
+			if usageMap, hasUsage := car["usage"].(map[string]any); online && hasUsage && len(usageMap) > 0 {
+				ev.ChatGPTProCarWithUsage++
+			}
 		}
 		if asBool(car["isTeam"]) {
 			ev.ChatGPTTeamCarCount++
@@ -882,16 +909,38 @@ func asFloat(v any) (float64, bool) {
 }
 
 func computeUsageProfile(ev *Evidence) {
-	// 1. Determine ChatGPT subscription & account tier.
+	// 1. Strictly classify ChatGPT tier using verified Pro evidence only
+	//    (ProCarListEnabled alone is a UI display toggle and never promotes to Pro).
+	hasVerifiedProCar := ev.ChatGPTProCarOnline > 0
+	hasVerifiedProPlan := ev.ChatGPTProPlanCount > 0
 	switch {
-	case ev.HasChatGPTPro || ev.ChatGPTProCarCount > 0 || (ev.HasChatGPT && ev.ProCarListEnabled):
+	case hasVerifiedProCar && hasVerifiedProPlan:
 		ev.ChatGPTTier = "Pro"
+		ev.ProEvidence = "car+plan"
+		ev.HasChatGPT = true
+	case hasVerifiedProCar:
+		ev.ChatGPTTier = "Pro"
+		ev.ProEvidence = "car_online"
+		ev.HasChatGPT = true
+	case hasVerifiedProPlan:
+		ev.ChatGPTTier = "Pro"
+		ev.ProEvidence = "plan"
+		ev.HasChatGPT = true
+	case ev.ChatGPTProCarCount > 0:
+		ev.ChatGPTTier = "ProOffline"
+		ev.ProEvidence = "car_offline"
 		ev.HasChatGPT = true
 	case ev.HasChatGPTPlus || ev.ChatGPTPlusCarCount > 0 || ev.ChatGPTTeamCarCount > 0:
 		ev.ChatGPTTier = "Plus"
+		if ev.ProCarListEnabled {
+			ev.ProEvidence = "switch_only"
+		}
 		ev.HasChatGPT = true
 	case ev.HasChatGPT || ev.HasFreeChatGPT:
 		ev.ChatGPTTier = "Standard"
+		if ev.ProCarListEnabled {
+			ev.ProEvidence = "switch_only"
+		}
 	default:
 		ev.ChatGPTTier = "None"
 	}
@@ -904,10 +953,12 @@ func computeUsageProfile(ev *Evidence) {
 	if ev.HasChatGPTPlus {
 		score += 10
 	}
-	if ev.HasChatGPTPro || ev.ChatGPTProCarCount > 0 {
+	if hasVerifiedProCar && hasVerifiedProPlan {
+		score += 25
+	} else if hasVerifiedProCar || hasVerifiedProPlan {
 		score += 20
-	} else if ev.ProCarListEnabled {
-		score += 10
+	} else if ev.ChatGPTProCarCount > 0 {
+		score += 5
 	}
 	if ev.PlanCount >= 3 {
 		score += 15
