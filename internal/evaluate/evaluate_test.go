@@ -367,3 +367,62 @@ func TestEvaluateChatGPTPlusOnlyAndClaudeOnly(t *testing.T) {
 		t.Fatalf("expected no ChatGPT, got has=%v tier=%q", resClaude.Evidence.HasChatGPT, resClaude.Evidence.ChatGPTTier)
 	}
 }
+
+func TestEvaluateChatGPTDeepFeaturesV091(t *testing.T) {
+	f := &mockPosterFetcher{
+		mockFetcher: mockFetcher{
+			responses: map[string]FetchResponse{
+				"/frontend-api/getConfig": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":{"backendVersion":"20261127140856","isAuth":true,"isEnableFreeChatgpt":true,"isEnabledProCarList":true,"isEnableChatgptWork":true,"isAuthCodex":true,"isBuyCrossChat":true,"isChatGptFileBackup":true,"isShowChatgptUsage":true,"isEnabledChatBuySub":true,"chatgptProName":"至尊Pro池","insiteBuy":true}}`),
+				},
+				"/frontend-api/getLoginConfig": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":{"theme":"/laike/","siteLogo":"/laike/logo.svg","isEnabledWechat":false}}`),
+				},
+				"/frontend-api/getOfficialStatus": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":{"chatgptStatus":"正常运行","claudeStatus":"正常运行","claudeCodeStatus":"正常运行","grokStatus":"正常运行"}}`),
+				},
+				"/frontend-api/getSubType": {
+					StatusCode: 200,
+					Kind:       KindOK,
+					Body:       []byte(`{"code":1,"data":[{"id":1,"name":"Pro月卡","money":99.5,"validDays":30,"subType":"chatgpt","isApi":1,"detail":"[{\"name\":\"chatgpt\",\"isPlus\":1,\"isMax\":1,\"limit\":80,\"per\":\"3h\",\"billingType\":\"count\"}]"}]}`),
+				},
+			},
+		},
+		postResponses: map[string]FetchResponse{
+			"/frontend-api/carpage": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"pagination":{"total":2},"list":[{"carID":"c1","isPro":1,"isPlus":1,"isWork":1,"status":1,"desc":"繁忙","dayUsedNums":42,"usage":{"deep_research":{"remaining":8},"image_gen":{"remaining":20},"codex_usage":{"primary_window":{"used_percent":35}}}},{"carID":"c2","isPlus":1,"status":1,"clears_in":120}]}}`),
+			},
+			"/frontend-api/carpage?isPublicFleet=1": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"pagination":{"total":4},"list":[{"carID":"f1","status":1}]}}`),
+			},
+		},
+	}
+
+	res, err := Evaluate(context.Background(), f, "deep.example.ai", "ct")
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+	ev := res.Evidence
+	if ev.ChatGPTStatus != "正常运行" || !ev.ChatGPTWorkEnabled || !ev.CodexEnabled || !ev.CrossChatEnabled || !ev.FileBackupEnabled {
+		t.Fatalf("missing config/status flags: %+v", ev)
+	}
+	if !ev.ChatGPTAPIIncluded || ev.ChatGPTMinPrice != 99.5 || ev.ChatGPTProMinPrice != 99.5 || ev.ChatGPTQuotaSummary != "80/3h" {
+		t.Fatalf("unexpected subtype metrics: api=%v min=%v proMin=%v quota=%q", ev.ChatGPTAPIIncluded, ev.ChatGPTMinPrice, ev.ChatGPTProMinPrice, ev.ChatGPTQuotaSummary)
+	}
+	if ev.ChatGPTCarReady != 1 || ev.ChatGPTCarBusy != 1 || ev.ChatGPTWorkCarCount != 1 || ev.ChatGPTFreeCarTotal != 4 {
+		t.Fatalf("unexpected car metrics: ready=%d busy=%d work=%d free=%d", ev.ChatGPTCarReady, ev.ChatGPTCarBusy, ev.ChatGPTWorkCarCount, ev.ChatGPTFreeCarTotal)
+	}
+	if ev.ChatGPTDeepResearchCars != 1 || ev.ChatGPTImageGenCars != 1 || ev.ChatGPTCodexUsageCars != 1 {
+		t.Fatalf("unexpected usage capability cars: dr=%d ig=%d codex=%d", ev.ChatGPTDeepResearchCars, ev.ChatGPTImageGenCars, ev.ChatGPTCodexUsageCars)
+	}
+}

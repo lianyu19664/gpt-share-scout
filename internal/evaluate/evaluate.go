@@ -17,7 +17,7 @@ import (
 
 // RuleBaseline identifies the active fingerprint baseline verified against
 // jurieo/gpt-share-server:20261127140856.
-const RuleBaseline = "gpt-share-20261127140856-v5"
+const RuleBaseline = "gpt-share-20261127140856-v6"
 
 // Verdict is the final five-state classification for a probed hostname.
 type Verdict string
@@ -85,38 +85,58 @@ func (e *TransientError) Unwrap() error {
 // including product authorization, ChatGPT subscription/Pro-tier capabilities,
 // live fleet counts, and an aggregated usage maturity profile.
 type Evidence struct {
-	Baseline             string   `json:"baseline"`
-	BackendVersion       string   `json:"backend_version,omitempty"`
-	Theme                string   `json:"theme,omitempty"`
-	SiteName             string   `json:"site_name,omitempty"`
-	RegistrationOpen     bool     `json:"registration_open,omitempty"`
-	PaymentOpen          bool     `json:"payment_open,omitempty"`
-	HasFaka              bool     `json:"has_faka,omitempty"`
-	VoiceEnabled         bool     `json:"voice_enabled,omitempty"`
-	PlansAvailable       bool     `json:"plans_available,omitempty"`
-	LoginRequired        bool     `json:"login_required,omitempty"`
-	OfficialStatusHit    bool     `json:"official_status_hit,omitempty"`
-	HasChatGPT           bool     `json:"has_chatgpt,omitempty"`
-	HasChatGPTPlus       bool     `json:"has_chatgpt_plus,omitempty"`
-	HasChatGPTPro        bool     `json:"has_chatgpt_pro,omitempty"`
-	HasFreeChatGPT       bool     `json:"has_free_chatgpt,omitempty"`
-	ProCarListEnabled    bool     `json:"pro_car_list_enabled,omitempty"`
-	ChatGPTTier          string   `json:"chatgpt_tier,omitempty"`
-	AuthorizedProducts   []string `json:"authorized_products,omitempty"`
-	OAuthProviders       []string `json:"oauth_providers,omitempty"`
-	PlanCount            int      `json:"plan_count,omitempty"`
-	ChatGPTPlanCount     int      `json:"chatgpt_plan_count,omitempty"`
-	ChatGPTPlusPlanCount int      `json:"chatgpt_plus_plan_count,omitempty"`
-	ChatGPTProPlanCount  int      `json:"chatgpt_pro_plan_count,omitempty"`
-	ChatGPTCarTotal      int      `json:"chatgpt_car_total,omitempty"`
-	ChatGPTCarOnline     int      `json:"chatgpt_car_online,omitempty"`
-	ChatGPTProCarCount   int      `json:"chatgpt_pro_car_count,omitempty"`
-	ChatGPTTeamCarCount  int      `json:"chatgpt_team_car_count,omitempty"`
-	ChatGPTPlusCarCount  int      `json:"chatgpt_plus_car_count,omitempty"`
-	UsageLevel           string   `json:"usage_level,omitempty"`
-	UsageScore           int      `json:"usage_score,omitempty"`
-	MatchedSignals       []string `json:"matched_signals,omitempty"`
-	HTTPStatusCodes      []int    `json:"http_status_codes,omitempty"`
+	Baseline                string   `json:"baseline"`
+	BackendVersion          string   `json:"backend_version,omitempty"`
+	Theme                   string   `json:"theme,omitempty"`
+	SiteName                string   `json:"site_name,omitempty"`
+	RegistrationOpen        bool     `json:"registration_open,omitempty"`
+	PaymentOpen             bool     `json:"payment_open,omitempty"`
+	HasFaka                 bool     `json:"has_faka,omitempty"`
+	VoiceEnabled            bool     `json:"voice_enabled,omitempty"`
+	PlansAvailable          bool     `json:"plans_available,omitempty"`
+	LoginRequired           bool     `json:"login_required,omitempty"`
+	OfficialStatusHit       bool     `json:"official_status_hit,omitempty"`
+	HasChatGPT              bool     `json:"has_chatgpt,omitempty"`
+	HasChatGPTPlus          bool     `json:"has_chatgpt_plus,omitempty"`
+	HasChatGPTPro           bool     `json:"has_chatgpt_pro,omitempty"`
+	HasFreeChatGPT          bool     `json:"has_free_chatgpt,omitempty"`
+	ProCarListEnabled       bool     `json:"pro_car_list_enabled,omitempty"`
+	ChatGPTTier             string   `json:"chatgpt_tier,omitempty"`
+	AuthorizedProducts      []string `json:"authorized_products,omitempty"`
+	OAuthProviders          []string `json:"oauth_providers,omitempty"`
+	PlanCount               int      `json:"plan_count,omitempty"`
+	ChatGPTPlanCount        int      `json:"chatgpt_plan_count,omitempty"`
+	ChatGPTPlusPlanCount    int      `json:"chatgpt_plus_plan_count,omitempty"`
+	ChatGPTProPlanCount     int      `json:"chatgpt_pro_plan_count,omitempty"`
+	ChatGPTStatus           string   `json:"chatgpt_status,omitempty"`
+	ChatGPTWorkEnabled      bool     `json:"chatgpt_work_enabled,omitempty"`
+	CodexEnabled            bool     `json:"codex_enabled,omitempty"`
+	CrossChatEnabled        bool     `json:"cross_chat_enabled,omitempty"`
+	FileBackupEnabled       bool     `json:"file_backup_enabled,omitempty"`
+	ShowUsageEnabled        bool     `json:"show_usage_enabled,omitempty"`
+	ChatBuySubEnabled       bool     `json:"chat_buy_sub_enabled,omitempty"`
+	ChatGPTCustomGroupNames []string `json:"chatgpt_custom_group_names,omitempty"`
+	ChatGPTAPIIncluded      bool     `json:"chatgpt_api_included,omitempty"`
+	ChatGPTMinPrice         float64  `json:"chatgpt_min_price,omitempty"`
+	ChatGPTProMinPrice      float64  `json:"chatgpt_pro_min_price,omitempty"`
+	ChatGPTBillingTypes     []string `json:"chatgpt_billing_types,omitempty"`
+	ChatGPTQuotaSummary     string   `json:"chatgpt_quota_summary,omitempty"`
+	ChatGPTCarTotal         int      `json:"chatgpt_car_total,omitempty"`
+	ChatGPTCarOnline        int      `json:"chatgpt_car_online,omitempty"`
+	ChatGPTCarReady         int      `json:"chatgpt_car_ready,omitempty"`
+	ChatGPTCarBusy          int      `json:"chatgpt_car_busy,omitempty"`
+	ChatGPTProCarCount      int      `json:"chatgpt_pro_car_count,omitempty"`
+	ChatGPTTeamCarCount     int      `json:"chatgpt_team_car_count,omitempty"`
+	ChatGPTPlusCarCount     int      `json:"chatgpt_plus_car_count,omitempty"`
+	ChatGPTWorkCarCount     int      `json:"chatgpt_work_car_count,omitempty"`
+	ChatGPTFreeCarTotal     int      `json:"chatgpt_free_car_total,omitempty"`
+	ChatGPTDeepResearchCars int      `json:"chatgpt_deep_research_cars,omitempty"`
+	ChatGPTImageGenCars     int      `json:"chatgpt_image_gen_cars,omitempty"`
+	ChatGPTCodexUsageCars   int      `json:"chatgpt_codex_usage_cars,omitempty"`
+	UsageLevel              string   `json:"usage_level,omitempty"`
+	UsageScore              int      `json:"usage_score,omitempty"`
+	MatchedSignals          []string `json:"matched_signals,omitempty"`
+	HTTPStatusCodes         []int    `json:"http_status_codes,omitempty"`
 }
 
 // Result is the output of evaluating one candidate hostname.
@@ -287,13 +307,22 @@ func Evaluate(ctx context.Context, fetcher Fetcher, hostname, origin string) (Re
 		}
 	}
 
-	// Step 6: Optional POST /frontend-api/carpage (inspect public/guest ChatGPT fleet for Pro/Team/Plus counts).
+	// Step 6: Optional POST /frontend-api/carpage (inspect public/guest ChatGPT fleet for Pro/Team/Plus, load & capability quotas).
 	if poster, ok := fetcher.(JSONPoster); ok {
 		resp6, postErr := poster.PostJSON(ctx, "/frontend-api/carpage", []byte(`{"page":1,"size":200}`))
 		if postErr == nil && resp6.Kind == KindOK && resp6.StatusCode == 200 {
 			res.Evidence.HTTPStatusCodes = append(res.Evidence.HTTPStatusCodes, resp6.StatusCode)
 			if obj, decErr := DecodeStrictJSONObject(resp6.Body); decErr == nil {
-				parseCarpagePayload(obj, &res.Evidence)
+				parseCarpagePayload(obj, &res.Evidence, false)
+			}
+		}
+		if res.Evidence.HasFreeChatGPT {
+			resp6Free, freeErr := poster.PostJSON(ctx, "/frontend-api/carpage?isPublicFleet=1", []byte(`{"page":1,"size":200}`))
+			if freeErr == nil && resp6Free.Kind == KindOK && resp6Free.StatusCode == 200 {
+				res.Evidence.HTTPStatusCodes = append(res.Evidence.HTTPStatusCodes, resp6Free.StatusCode)
+				if obj, decErr := DecodeStrictJSONObject(resp6Free.Body); decErr == nil {
+					parseCarpagePayload(obj, &res.Evidence, true)
+				}
 			}
 		}
 	}
@@ -462,6 +491,31 @@ func parseConfigPayload(obj map[string]any, ev *Evidence) bool {
 		ev.ProCarListEnabled = true
 		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getConfig:pro_car_list")
 	}
+	if asBool(data["isEnableChatgptWork"]) {
+		ev.ChatGPTWorkEnabled = true
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getConfig:chatgpt_work")
+	}
+	if asBool(data["isAuthCodex"]) || strings.TrimSpace(asString(data["codexClientUrl"])) != "" {
+		ev.CodexEnabled = true
+	}
+	if asBool(data["isBuyCrossChat"]) {
+		ev.CrossChatEnabled = true
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getConfig:cross_chat")
+	}
+	if asBool(data["isChatGptFileBackup"]) {
+		ev.FileBackupEnabled = true
+	}
+	if asBool(data["isShowChatgptUsage"]) {
+		ev.ShowUsageEnabled = true
+	}
+	if asBool(data["isEnabledChatBuySub"]) {
+		ev.ChatBuySubEnabled = true
+	}
+	for _, gnKey := range []string{"chatgptProName", "chatgptTeamName", "chatgptPlusName"} {
+		if gn := strings.TrimSpace(asString(data[gnKey])); gn != "" {
+			ev.ChatGPTCustomGroupNames = appendUnique(ev.ChatGPTCustomGroupNames, gn)
+		}
+	}
 	productFlags := []struct {
 		key  string
 		name string
@@ -540,7 +594,10 @@ func parseOfficialStatusPayload(obj map[string]any, ev *Evidence) bool {
 		}
 	}
 	ev.OfficialStatusHit = true
-	ev.MatchedSignals = append(ev.MatchedSignals, "api:getOfficialStatus")
+	if st := strings.TrimSpace(asString(data["chatgptStatus"])); st != "" {
+		ev.ChatGPTStatus = st
+	}
+	ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getOfficialStatus")
 	return true
 }
 
@@ -596,8 +653,20 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 						planHasPlus = true
 					}
 					// Per jurieo/gpt-share-server schema: isMax on chatgpt denotes ChatGPT Pro.
-					if asBool(d["isMax"]) || asBool(d["isPro"]) {
+					if asBool(d["isMax"]) || asBool(d["isPro"]) || asBool(d["isChatgptPro"]) {
 						planHasPro = true
+					}
+					if bt := strings.ToLower(strings.TrimSpace(asString(d["billingType"]))); bt != "" {
+						ev.ChatGPTBillingTypes = appendUnique(ev.ChatGPTBillingTypes, bt)
+					}
+					if ev.ChatGPTQuotaSummary == "" {
+						lim, hasLim := asInt(d["limit"])
+						per := strings.TrimSpace(asString(d["per"]))
+						if hasLim && lim > 0 && per != "" {
+							ev.ChatGPTQuotaSummary = fmt.Sprintf("%d/%s", lim, per)
+						} else if hasLim && lim == 0 {
+							ev.ChatGPTQuotaSummary = "不限次"
+						}
 					}
 				}
 			}
@@ -615,16 +684,24 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 				if asBool(plan["isPlus"]) {
 					planHasPlus = true
 				}
-				if asBool(plan["isMax"]) || asBool(plan["isPro"]) {
+				if asBool(plan["isMax"]) || asBool(plan["isPro"]) || asBool(plan["isChatgptPro"]) {
 					planHasPro = true
 				}
 			}
 		}
 
+		price, hasPrice := asFloat(plan["money"])
 		if planHasChatGPT {
 			ev.HasChatGPT = true
 			ev.ChatGPTPlanCount++
 			ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:chatgpt")
+			if asBool(plan["isApi"]) {
+				ev.ChatGPTAPIIncluded = true
+				ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:chatgpt_api")
+			}
+			if hasPrice && price > 0 && (ev.ChatGPTMinPrice == 0 || price < ev.ChatGPTMinPrice) {
+				ev.ChatGPTMinPrice = price
+			}
 		}
 		if planHasPlus {
 			ev.HasChatGPTPlus = true
@@ -635,6 +712,9 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 			ev.HasChatGPTPro = true
 			ev.ChatGPTProPlanCount++
 			ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getSubType:chatgpt_pro")
+			if hasPrice && price > 0 && (ev.ChatGPTProMinPrice == 0 || price < ev.ChatGPTProMinPrice) {
+				ev.ChatGPTProMinPrice = price
+			}
 		}
 	}
 }
@@ -666,7 +746,7 @@ func parseSubTypeDetail(raw any) []map[string]any {
 	return out
 }
 
-func parseCarpagePayload(obj map[string]any, ev *Evidence) {
+func parseCarpagePayload(obj map[string]any, ev *Evidence, isPublicFleet bool) {
 	code, hasCode := asInt(obj["code"])
 	if !hasCode || code != 1 {
 		return
@@ -685,6 +765,13 @@ func parseCarpagePayload(obj map[string]any, ev *Evidence) {
 	if total == 0 && len(list) == 0 {
 		return
 	}
+	if isPublicFleet {
+		ev.ChatGPTFreeCarTotal = total
+		ev.HasFreeChatGPT = true
+		ev.HasChatGPT = true
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:carpage:free_fleet")
+		return
+	}
 	ev.ChatGPTCarTotal = total
 	ev.HasChatGPT = true
 	ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:carpage:public")
@@ -693,10 +780,26 @@ func parseCarpagePayload(obj map[string]any, ev *Evidence) {
 		if !ok {
 			continue
 		}
-		if statusVal, hasStatus := car["status"]; !hasStatus || asBool(statusVal) {
-			ev.ChatGPTCarOnline++
+		online := true
+		if statusVal, hasStatus := car["status"]; hasStatus && !asBool(statusVal) {
+			online = false
 		}
-		if asBool(car["isPro"]) {
+		if online {
+			ev.ChatGPTCarOnline++
+			if !isCarInCooldown(car) {
+				ev.ChatGPTCarReady++
+			}
+		}
+		desc := asString(car["desc"])
+		color := strings.ToLower(strings.TrimSpace(asString(car["color"])))
+		dayUsed, _ := asInt(car["dayUsedNums"])
+		cnt, _ := asInt(car["count"])
+		if strings.Contains(desc, "繁忙") || strings.Contains(desc, "满载") ||
+			color == "warning" || color == "danger" || color == "red" || color == "orange" ||
+			dayUsed > 0 || cnt > 0 {
+			ev.ChatGPTCarBusy++
+		}
+		if asBool(car["isPro"]) || asBool(car["isChatgptPro"]) {
 			ev.ChatGPTProCarCount++
 			ev.HasChatGPTPro = true
 		}
@@ -707,9 +810,74 @@ func parseCarpagePayload(obj map[string]any, ev *Evidence) {
 			ev.ChatGPTPlusCarCount++
 			ev.HasChatGPTPlus = true
 		}
+		if asBool(car["isWork"]) {
+			ev.ChatGPTWorkCarCount++
+		}
+		if usage, ok := car["usage"].(map[string]any); ok {
+			if dr, ok := usage["deep_research"].(map[string]any); ok {
+				if rem, ok := asInt(dr["remaining"]); ok && rem > 0 {
+					ev.ChatGPTDeepResearchCars++
+				}
+			}
+			if ig, ok := usage["image_gen"].(map[string]any); ok {
+				if rem, ok := asInt(ig["remaining"]); ok && rem > 0 {
+					ev.ChatGPTImageGenCars++
+				}
+			}
+			if cu, ok := usage["codex_usage"].(map[string]any); ok {
+				if hasCodexRemaining(cu) {
+					ev.ChatGPTCodexUsageCars++
+				}
+			}
+		}
 	}
 	if ev.ChatGPTProCarCount > 0 {
 		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:carpage:chatgpt_pro")
+	}
+	if ev.ChatGPTDeepResearchCars > 0 {
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:carpage:deep_research")
+	}
+	if ev.ChatGPTImageGenCars > 0 {
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:carpage:image_gen")
+	}
+	if ev.ChatGPTCodexUsageCars > 0 {
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:carpage:codex_usage")
+	}
+}
+
+func isCarInCooldown(car map[string]any) bool {
+	for _, key := range []string{"clears_in", "team_clears_in", "clears_in_usage", "clears_in_pro", "clears_in_think"} {
+		if v, ok := asInt(car[key]); ok && v > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCodexRemaining(cu map[string]any) bool {
+	for _, key := range []string{"primary_window", "secondary_window"} {
+		if win, ok := cu[key].(map[string]any); ok {
+			if used, ok := asFloat(win["used_percent"]); ok && used < 100 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func asFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case float64:
+		return n, true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
 	}
 }
 
@@ -761,6 +929,15 @@ func computeUsageProfile(ev *Evidence) {
 		score += 5
 	}
 	if ev.ChatGPTCarTotal >= 10 {
+		score += 5
+	}
+	if ev.CrossChatEnabled || ev.FileBackupEnabled || ev.VoiceEnabled {
+		score += 5
+	}
+	if ev.ChatGPTWorkEnabled || ev.CodexEnabled || ev.ChatGPTAPIIncluded {
+		score += 5
+	}
+	if ev.ChatGPTDeepResearchCars > 0 || ev.ChatGPTImageGenCars > 0 || ev.ChatGPTCodexUsageCars > 0 {
 		score += 5
 	}
 	if score > 100 {

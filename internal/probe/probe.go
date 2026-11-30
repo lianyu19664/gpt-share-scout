@@ -225,8 +225,13 @@ func (s *Session) doRequest(ctx context.Context, method, reqPath string, payload
 	}
 
 	targetURL := *s.baseURL
-	targetURL.Path = reqPath
-	targetURL.RawQuery = ""
+	if p, q, hasQ := strings.Cut(reqPath, "?"); hasQ {
+		targetURL.Path = p
+		targetURL.RawQuery = q
+	} else {
+		targetURL.Path = reqPath
+		targetURL.RawQuery = ""
+	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, s.client.cfg.RequestTimeout)
 	defer cancel()
