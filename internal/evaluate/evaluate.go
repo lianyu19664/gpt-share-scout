@@ -789,8 +789,7 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 	}
 	if len(planSigs) > 0 {
 		sort.Strings(planSigs)
-		ev.PlanSetHash = sha256Hex([]byte(strings.Join(planSigs, "
-")))[:16]
+		ev.PlanSetHash = sha256Hex([]byte(strings.Join(planSigs, "\n")))[:16]
 	}
 }
 
@@ -954,8 +953,7 @@ func computeNoticeHash(data map[string]any) string {
 			parts = append(parts, key+"="+v)
 		}
 	}
-	joined := strings.Join(parts, "
-")
+	joined := strings.Join(parts, "\n")
 	if len([]rune(joined)) < 20 {
 		return ""
 	}
