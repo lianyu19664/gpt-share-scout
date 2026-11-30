@@ -123,7 +123,8 @@ type Evidence struct {
 	ChatGPTPlusMinDays      int      `json:"chatgpt_plus_min_days,omitempty"`
 	ChatGPTProMinPrice      float64  `json:"chatgpt_pro_min_price,omitempty"`
 	ChatGPTProMinDays       int      `json:"chatgpt_pro_min_days,omitempty"`
-	ChatGPTProMonthlyPrice  float64  `json:"chatgpt_pro_monthly_price,omitempty"`
+	ChatGPTProDailyPrice    float64  `json:"chatgpt_pro_daily_price,omitempty"`
+	ChatGPTProDailyPlanDays int      `json:"chatgpt_pro_daily_plan_days,omitempty"`
 	ChatGPTBillingTypes     []string `json:"chatgpt_billing_types,omitempty"`
 	ChatGPTQuotaSummary     string   `json:"chatgpt_quota_summary,omitempty"`
 	ChatGPTCarTotal         int      `json:"chatgpt_car_total,omitempty"`
@@ -729,10 +730,13 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 					ev.ChatGPTProMinPrice = price
 					ev.ChatGPTProMinDays = int(validDays)
 				}
-				if validDays > 0 {
-					monthly := price / float64(validDays) * 30.0
-					if ev.ChatGPTProMonthlyPrice == 0 || monthly < ev.ChatGPTProMonthlyPrice {
-						ev.ChatGPTProMonthlyPrice = monthly
+				// Compute cheapest daily price among short-term Pro plans (1..45 days),
+				// excluding >45-day / annual / lifetime plans due to site-survival risk.
+				if validDays >= 1 && validDays <= 45 {
+					daily := price / float64(validDays)
+					if ev.ChatGPTProDailyPrice == 0 || daily < ev.ChatGPTProDailyPrice {
+						ev.ChatGPTProDailyPrice = daily
+						ev.ChatGPTProDailyPlanDays = int(validDays)
 					}
 				}
 			}

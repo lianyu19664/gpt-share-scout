@@ -477,3 +477,41 @@ func TestEvaluateSwitchOnlyNotFalsePro(t *testing.T) {
 		t.Fatalf("unexpected pricing split: plus=%v/%dd pro=%v", ev.ChatGPTPlusMinPrice, ev.ChatGPTPlusMinDays, ev.ChatGPTProMinPrice)
 	}
 }
+
+func TestEvaluateProDailyPriceLeq45Days(t *testing.T) {
+	f := &mockFetcher{
+		responses: map[string]FetchResponse{
+			"/frontend-api/getConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"backendVersion":"20261127140856","isAuth":true,"insiteBuy":true}}`),
+			},
+			"/frontend-api/getLoginConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"theme":"/laike/","siteLogo":"/laike/logo.svg","isEnabledWechat":false}}`),
+			},
+			"/frontend-api/getOfficialStatus": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"chatgptStatus":"正常运行","claudeStatus":"正常运行","claudeCodeStatus":"正常运行","grokStatus":"正常运行"}}`),
+			},
+			"/frontend-api/getSubType": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":[{"id":1,"name":"Pro日卡","money":9.9,"validDays":1,"subType":"chatgpt","detail":"[{\"name\":\"chatgpt\",\"isPlus\":1,\"isMax\":1}]"},{"id":2,"name":"Pro月卡","money":90,"validDays":30,"subType":"chatgpt","detail":"[{\"name\":\"chatgpt\",\"isPlus\":1,\"isMax\":1}]"},{"id":3,"name":"Pro永久卡","money":299,"validDays":9999,"subType":"chatgpt","detail":"[{\"name\":\"chatgpt\",\"isPlus\":1,\"isMax\":1}]"}]}`),
+			},
+		},
+	}
+	res, err := Evaluate(context.Background(), f, "daily.example.ai", "ct")
+	if err != nil {
+		t.Fatalf("Evaluate failed: %v", err)
+	}
+	ev := res.Evidence
+	if ev.ChatGPTProMinPrice != 9.9 || ev.ChatGPTProMinDays != 1 {
+		t.Fatalf("expected cheapest Pro 9.9/1d, got %v/%dd", ev.ChatGPTProMinPrice, ev.ChatGPTProMinDays)
+	}
+	if ev.ChatGPTProDailyPrice != 3.0 || ev.ChatGPTProDailyPlanDays != 30 {
+		t.Fatalf("expected Pro daily price 3.0 from 30d plan (ignoring 9999d), got %v (%dd)", ev.ChatGPTProDailyPrice, ev.ChatGPTProDailyPlanDays)
+	}
+}
