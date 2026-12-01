@@ -198,3 +198,8 @@ gpt-share-scout/
 5. **严格去假 Pro 与分价核算（`v0.9.2`）**：`isEnabledProCarList` 仅作为 UI 开关备注（`pro_evidence=switch_only`），**不再单独判为 Pro**；仅当存在实测在线无冷却 Pro 车（`chatgpt_pro_car_online > 0`，并同步记录带真实 `usage` 对象的 `chatgpt_pro_car_with_usage` 以区分虚拟充数车）或公开 Pro 套餐（`isMax=1`）时才评定为 `Pro`（标注 `car+plan` / `car_online` / `plan`），同时将 Plus 最低价/天数与 Pro 最低价/天数/≤45天最低折合天价（仅统计 `1 <= validDays <= 45` 的短期 Pro 套餐，排除 >45 天长周期与永久卡）彻底拆开统计。
 6. **自动分级与使用程度评分**：输出 `chatgpt_tier`（`Pro` / `ProOffline` / `Plus` / `Standard` / `None`）、`pro_evidence` 及综合活跃度 `usage_score`（0～100）/ `usage_level`（`High` / `Medium` / `Low`），并同步展示于本地 Web UI 与 CSV 导出。
 7. **同后端归因与多域名聚类指纹（`v0.9.4`）**：自动提取 `car_pool_hash`（排序后的 `carID` 集合哈希）、`plan_set_hash`（套餐库签名哈希）、`turnstile_site_key`、`faka_url`、`custom_logo_url`、`notice_hash`（公告文本哈希）、非 CDN `origin_ip` 与 `is_proxy`（分销代理标记），支持跨域名/跨 Cloudflare 自动聚类同源后端。
+
+### 6.4 生产实测基线与聚类去重结果（截至 2026-12-01）
+- **全量 CT 采集**：`batch-46151799062`（16 加密分卷，共 8.14 GiB，约 3.01 亿去重域名；`state-latest` 增量水位已就绪）。
+- **AI 白名单定向探测**：`probe.yml` 16 路并发 30 分 05 秒完成 5,559,617 条 AI 域名探测（过滤 98.15%），确认 77 个 `PublicPurchaseCandidate` 目标站。
+- **`v0.9.4` 深度核验与同后端去重**：77 个域名归因聚类为 **41 个独立后端**（含 18 个多域名镜像/分销集群），其中 **9 个独立后端经实测拥有在线且带真实余量的 ChatGPT Pro 车**（按 `1 ≤ validDays ≤ 45` 短期口径统计折合最低天价）。
