@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -145,6 +147,7 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 	if err != nil {
 		return err
 	}
+	defer client.Close()
 
 	inputFiles, err := resolveHarvestInputs(cfg.Input)
 	if err != nil {
@@ -158,10 +161,14 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 	}
 	jobs := make(chan workItem, pCfg.GlobalConcurrency*2)
 	saveCh := make(chan evaluate.Result, pCfg.GlobalConcurrency*2)
+	retryCh := make(chan store.RetryRequest, pCfg.GlobalConcurrency*2)
 	var saveWG sync.WaitGroup
+	var retryWG sync.WaitGroup
 	var wg sync.WaitGroup
 	var errMu sync.Mutex
 	var firstErr error
+	var permDNSSkipped atomic.Int64
+	skipProgress := !cfg.Resume
 	recordErr := func(e error) {
 		if e == nil || errors.Is(e, context.Canceled) {
 			return
@@ -171,6 +178,13 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 			firstErr = e
 		}
 		errMu.Unlock()
+	}
+
+	enqueueRetry := func(req store.RetryRequest) {
+		if req.Attempt < store.MaxRetryAttempts && tracker != nil {
+			tracker.RecordRetryError(req.Cause)
+		}
+		retryCh <- req
 	}
 
 	worker := func() {
@@ -190,11 +204,16 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 				if tracker != nil {
 					tracker.WorkerLeave()
 				}
-				queued, schedErr := st.ScheduleRetry(ctx, item.hostname, item.origin, item.attempt, 0, err)
-				if queued && tracker != nil {
-					tracker.RecordRetryError(err)
+				if probe.IsPermanentSessionError(err) {
+					permDNSSkipped.Add(1)
+					continue
 				}
-				recordErr(schedErr)
+				enqueueRetry(store.RetryRequest{
+					Hostname: item.hostname,
+					Origin:   item.origin,
+					Attempt:  item.attempt,
+					Cause:    err,
+				})
 				continue
 			}
 			res, evalErr := evaluate.Evaluate(ctx, sess, item.hostname, item.origin)
@@ -206,11 +225,13 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 			if evalErr != nil {
 				var tErr *evaluate.TransientError
 				if errors.As(evalErr, &tErr) {
-					queued, schedErr := st.ScheduleRetry(ctx, item.hostname, item.origin, item.attempt, tErr.RetryAfter, tErr)
-					if queued && tracker != nil {
-						tracker.RecordRetryError(tErr)
-					}
-					recordErr(schedErr)
+					enqueueRetry(store.RetryRequest{
+						Hostname:   item.hostname,
+						Origin:     item.origin,
+						Attempt:    item.attempt,
+						RetryAfter: tErr.RetryAfter,
+						Cause:      tErr,
+					})
 					continue
 				}
 				recordErr(evalErr)
@@ -232,17 +253,19 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 				return
 			}
 			writeCtx := ctx
+			var cancel context.CancelFunc
 			if writeCtx.Err() != nil {
-				var cancel context.CancelFunc
 				writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
 			}
-			if saveErr := st.SaveResultsBatch(writeCtx, batch, cfg.SkipWAFStore); saveErr != nil {
+			if saveErr := st.SaveResultsBatchOpts(writeCtx, batch, cfg.SkipWAFStore, skipProgress); saveErr != nil {
 				recordErr(saveErr)
 			} else if tracker != nil {
 				for _, r := range batch {
 					tracker.RecordResult(r)
 				}
+			}
+			if cancel != nil {
+				cancel()
 			}
 			batch = batch[:0]
 		}
@@ -263,9 +286,59 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 		}
 	}()
 
+	retryWG.Add(1)
+	go func() {
+		defer retryWG.Done()
+		const maxBatch = 100
+		batch := make([]store.RetryRequest, 0, maxBatch)
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		flushRetries := func() {
+			if len(batch) == 0 {
+				return
+			}
+			writeCtx := ctx
+			var cancel context.CancelFunc
+			if writeCtx.Err() != nil {
+				writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			}
+			if schedErr := st.ScheduleRetriesBatch(writeCtx, batch); schedErr != nil {
+				recordErr(schedErr)
+			}
+			if cancel != nil {
+				cancel()
+			}
+			batch = batch[:0]
+		}
+		for {
+			select {
+			case req, ok := <-retryCh:
+				if !ok {
+					flushRetries()
+					return
+				}
+				batch = append(batch, req)
+				if len(batch) >= maxBatch {
+					flushRetries()
+				}
+			case <-ticker.C:
+				flushRetries()
+			}
+		}
+	}()
+
 	for i := 0; i < pCfg.GlobalConcurrency; i++ {
 		wg.Add(1)
 		go worker()
+	}
+
+	shutdownWorkers := func() {
+		close(jobs)
+		wg.Wait()
+		close(retryCh)
+		retryWG.Wait()
+		close(saveCh)
+		saveWG.Wait()
 	}
 
 	shardTotal := cfg.ShardTotal
@@ -274,10 +347,7 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 	}
 	shardIndex := cfg.ShardIndex
 	if shardIndex < 0 || shardIndex >= shardTotal {
-		close(jobs)
-		wg.Wait()
-		close(saveCh)
-		saveWG.Wait()
+		shutdownWorkers()
 		return fmt.Errorf("invalid shard index %d for total %d", shardIndex, shardTotal)
 	}
 	matcher := probe.NewKeywordMatcher(cfg.KeywordFilter)
@@ -290,10 +360,7 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 		}
 		reader, openErr := model.NewJSONLZstdReaderWithKey(ctx, inPath, cfg.DecryptKey)
 		if openErr != nil {
-			close(jobs)
-			wg.Wait()
-			close(saveCh)
-			saveWG.Wait()
+			shutdownWorkers()
 			return fmt.Errorf("open harvest input %q: %w", inPath, openErr)
 		}
 		for {
@@ -303,21 +370,29 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 			if cfg.MaxHosts > 0 && dispatched >= cfg.MaxHosts {
 				break
 			}
-			var cand model.Candidate
-			ok, readErr := reader.Next(ctx, &cand)
+			rawLine, ok, readErr := reader.NextRaw(ctx)
 			if readErr != nil {
 				_ = reader.Close()
-				close(jobs)
-				wg.Wait()
-				close(saveCh)
-				saveWG.Wait()
+				shutdownWorkers()
 				return fmt.Errorf("read candidate from %q: %w", inPath, readErr)
 			}
 			if !ok {
 				break
 			}
+			var cand model.Candidate
+			var decoded bool
+			host, fastOK := model.ExtractJSONHostname(rawLine)
+			if !fastOK {
+				if unmarshalErr := json.Unmarshal(rawLine, &cand); unmarshalErr != nil {
+					_ = reader.Close()
+					shutdownWorkers()
+					return fmt.Errorf("decode candidate from %q: %w", inPath, unmarshalErr)
+				}
+				host = cand.Hostname
+				decoded = true
+			}
 			if matcher != nil {
-				if !matcher.Match(cand.Hostname) {
+				if !matcher.Match(host) {
 					skippedByKeyword++
 					if tracker != nil {
 						tracker.RecordKeywordSkip()
@@ -337,13 +412,20 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 				}
 			}
 			if cfg.Resume {
-				done, checkErr := st.IsScanned(ctx, cand.Hostname)
+				done, checkErr := st.IsScanned(ctx, host)
 				if checkErr != nil {
 					recordErr(checkErr)
 					continue
 				}
 				if done {
 					continue
+				}
+			}
+			if !decoded {
+				if unmarshalErr := json.Unmarshal(rawLine, &cand); unmarshalErr != nil {
+					_ = reader.Close()
+					shutdownWorkers()
+					return fmt.Errorf("decode candidate from %q: %w", inPath, unmarshalErr)
 				}
 			}
 			select {
@@ -371,12 +453,12 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 		}
 	}
 
-	close(jobs)
-	wg.Wait()
-	close(saveCh)
-	saveWG.Wait()
+	shutdownWorkers()
 	if matcher != nil {
-		fmt.Printf("keyword filter %q: matched=%d skipped=%d dispatched=%d\n", cfg.KeywordFilter, matchedByKeyword, skippedByKeyword, dispatched)
+		fmt.Printf("keyword filter %q: matched=%d skipped=%d dispatched=%d perm_dns_skipped=%d\n",
+			cfg.KeywordFilter, matchedByKeyword, skippedByKeyword, dispatched, permDNSSkipped.Load())
+	} else if skipped := permDNSSkipped.Load(); skipped > 0 {
+		fmt.Printf("probe complete: dispatched=%d perm_dns_skipped=%d\n", dispatched, skipped)
 	}
 	if strings.TrimSpace(cfg.ExportOut) != "" {
 		outFile, createErr := os.Create(filepath.Clean(cfg.ExportOut))
@@ -384,12 +466,14 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 			return fmt.Errorf("create export file %q: %w", cfg.ExportOut, createErr)
 		}
 		writeCtx := ctx
+		var cancel context.CancelFunc
 		if writeCtx.Err() != nil {
-			var cancel context.CancelFunc
 			writeCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
 		}
 		expErr := st.Export(writeCtx, outFile, "jsonl", "")
+		if cancel != nil {
+			cancel()
+		}
 		closeErr := outFile.Close()
 		if expErr != nil {
 			return fmt.Errorf("auto-export hits to %q: %w", cfg.ExportOut, expErr)
@@ -527,8 +611,7 @@ func runFilter(ctx context.Context, args []string) (retErr error) {
 			return fmt.Errorf("open harvest input %q: %w", inPath, openErr)
 		}
 		for {
-			var cand model.Candidate
-			ok, readErr := reader.Next(ctx, &cand)
+			rawLine, ok, readErr := reader.NextRaw(ctx)
 			if readErr != nil {
 				_ = reader.Close()
 				return fmt.Errorf("read candidate from %q: %w", inPath, readErr)
@@ -536,11 +619,22 @@ func runFilter(ctx context.Context, args []string) (retErr error) {
 			if !ok {
 				break
 			}
-			if matcher != nil && !matcher.Match(cand.Hostname) {
-				skipped++
-				continue
+			if matcher != nil {
+				host, fastOK := model.ExtractJSONHostname(rawLine)
+				if !fastOK {
+					var cand model.Candidate
+					if unmarshalErr := json.Unmarshal(rawLine, &cand); unmarshalErr != nil {
+						_ = reader.Close()
+						return fmt.Errorf("decode candidate from %q: %w", inPath, unmarshalErr)
+					}
+					host = cand.Hostname
+				}
+				if !matcher.Match(host) {
+					skipped++
+					continue
+				}
 			}
-			if writeErr := writer.Write(ctx, cand); writeErr != nil {
+			if writeErr := writer.WriteRaw(ctx, rawLine); writeErr != nil {
 				_ = reader.Close()
 				return fmt.Errorf("write filtered candidate: %w", writeErr)
 			}

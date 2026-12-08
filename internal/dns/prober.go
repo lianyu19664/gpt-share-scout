@@ -21,12 +21,31 @@ import (
 const (
 	defaultTimeout     = 2 * time.Second
 	defaultConcurrency = 1024
+	defaultCacheTTL    = 60 * time.Second
+	maxCacheEntries    = 65536
+	maxDeadApexEntries = 131072
 )
 
 var (
 	ErrNXDomain        = errors.New("dns name does not exist")
 	ErrDeadApex        = errors.New("dns apex is known dead")
 	ErrNoPublicAddress = errors.New("no public unicast address")
+)
+
+var (
+	reservedIPv4Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+	reservedIPv6Prefixes = []netip.Prefix{
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("2001:db8::/32"),
+	}
 )
 
 var DefaultServers = []string{
@@ -36,12 +55,19 @@ var DefaultServers = []string{
 	"208.67.222.222:53", "208.67.220.220:53",
 }
 
+// IsPermanentError reports whether err represents a deterministic DNS failure
+// (NXDOMAIN, dead apex, or no public unicast address) that should not be retried.
+func IsPermanentError(err error) bool {
+	return errors.Is(err, ErrNXDomain) || errors.Is(err, ErrDeadApex) || errors.Is(err, ErrNoPublicAddress)
+}
+
 type Config struct {
 	Servers     []string
 	Timeout     time.Duration
 	Concurrency int
 	DNSServers  []string
 	SkipAAAA    bool
+	CacheTTL    time.Duration
 }
 
 func DefaultConfig() Config {
@@ -52,7 +78,7 @@ func DefaultConfig() Config {
 	if len(servers) == 0 {
 		servers = append([]string(nil), DefaultServers...)
 	}
-	return Config{Servers: servers, Timeout: defaultTimeout, Concurrency: defaultConcurrency}
+	return Config{Servers: servers, Timeout: defaultTimeout, Concurrency: defaultConcurrency, CacheTTL: defaultCacheTTL}
 }
 
 func NewProber(config Config) (*Prober, error) {
@@ -68,6 +94,11 @@ func NewProber(config Config) (*Prober, error) {
 	if config.Concurrency <= 0 {
 		config.Concurrency = defaultConcurrency
 	}
+	if config.CacheTTL < 0 {
+		config.CacheTTL = 0
+	} else if config.CacheTTL == 0 {
+		config.CacheTTL = defaultCacheTTL
+	}
 	servers := make([]string, 0, len(config.Servers))
 	for _, server := range config.Servers {
 		normalized, err := normalizeServer(server)
@@ -79,7 +110,16 @@ func NewProber(config Config) (*Prober, error) {
 	if len(servers) == 0 {
 		return nil, errors.New("at least one DNS server is required")
 	}
-	return &Prober{servers: servers, timeout: config.Timeout, concurrency: config.Concurrency, skipAAAA: config.SkipAAAA, deadApex: make(map[string]struct{})}, nil
+	return &Prober{
+		servers:     servers,
+		timeout:     config.Timeout,
+		concurrency: config.Concurrency,
+		skipAAAA:    config.SkipAAAA,
+		cacheTTL:    config.CacheTTL,
+		dnsClient:   &mdns.Client{Net: "udp", Timeout: config.Timeout, Dialer: &net.Dialer{Timeout: config.Timeout}},
+		deadApex:    make(map[string]struct{}),
+		cache:       make(map[string]dnsCacheEntry),
+	}, nil
 }
 
 // Probe resolves every hostname with a newly configured resolver pool.
@@ -91,14 +131,23 @@ func Probe(ctx context.Context, config Config, hostnames []string) ([]ProbeResul
 	return prober.ProbeAll(ctx, hostnames)
 }
 
+type dnsCacheEntry struct {
+	addrs     []netip.Addr
+	expiresAt time.Time
+}
+
 type Prober struct {
 	servers     []string
 	timeout     time.Duration
 	concurrency int
 	skipAAAA    bool
+	cacheTTL    time.Duration
+	dnsClient   *mdns.Client
 	next        atomic.Uint64
 	deadMu      sync.RWMutex
 	deadApex    map[string]struct{}
+	cacheMu     sync.RWMutex
+	cache       map[string]dnsCacheEntry
 	statTotal   atomic.Uint64
 	statLive    atomic.Uint64
 	statNX      atomic.Uint64
@@ -150,6 +199,12 @@ func (p *Prober) Probe(ctx context.Context, hostname string) (ProbeResult, error
 		result.Err = fmt.Errorf("probe %s: %w", host, ErrDeadApex)
 		return result, result.Err
 	}
+	if cached, ok := p.getCached(host); ok {
+		result.Addresses = cached
+		p.statTotal.Add(1)
+		p.statLive.Add(1)
+		return result, nil
+	}
 
 	p.statTotal.Add(1)
 	aRecords, err := p.exchange(ctx, host, mdns.TypeA)
@@ -166,6 +221,7 @@ func (p *Prober) Probe(ctx context.Context, hostname string) (ProbeResult, error
 	}
 	result.Addresses = append(result.Addresses, publicAddresses(aRecords, mdns.TypeA)...)
 	if len(result.Addresses) > 0 {
+		p.putCached(host, result.Addresses)
 		p.statLive.Add(1)
 		return result, nil
 	}
@@ -190,6 +246,7 @@ func (p *Prober) Probe(ctx context.Context, hostname string) (ProbeResult, error
 		result.Err = fmt.Errorf("probe %s: %w", host, ErrNoPublicAddress)
 		return result, result.Err
 	}
+	p.putCached(host, result.Addresses)
 	p.statLive.Add(1)
 	return result, nil
 }
@@ -263,8 +320,7 @@ func (p *Prober) exchange(ctx context.Context, hostname string, qtype uint16) (*
 		queryContext, cancel := context.WithTimeout(ctx, p.timeout)
 		request := new(mdns.Msg)
 		request.SetQuestion(mdns.Fqdn(hostname), qtype)
-		client := &mdns.Client{Net: "udp", Timeout: p.timeout, Dialer: &net.Dialer{Timeout: p.timeout}}
-		response, elapsed, err := client.ExchangeContext(queryContext, request, server)
+		response, elapsed, err := p.dnsClient.ExchangeContext(queryContext, request, server)
 		cancel()
 		if err != nil {
 			lastErr = fmt.Errorf("DNS %s query for %s via %s after %s: %w", mdns.TypeToString[qtype], hostname, server, elapsed, err)
@@ -294,7 +350,7 @@ func (p *Prober) exchange(ctx context.Context, hostname string, qtype uint16) (*
 }
 
 func publicAddresses(response *mdns.Msg, qtype uint16) []netip.Addr {
-	addresses := make([]netip.Addr, 0)
+	addresses := make([]netip.Addr, 0, len(response.Answer))
 	for _, answer := range response.Answer {
 		var candidate netip.Addr
 		var parsed bool
@@ -322,18 +378,14 @@ func IsPublicUnicast(address netip.Addr) bool {
 		return false
 	}
 	if address.Is4() {
-		for _, prefix := range []netip.Prefix{
-			netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("169.254.0.0/16"),
-			netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.0/24"),
-			netip.MustParsePrefix("203.0.113.0/24"), netip.MustParsePrefix("224.0.0.0/4"), netip.MustParsePrefix("240.0.0.0/4"),
-		} {
+		for _, prefix := range reservedIPv4Prefixes {
 			if prefix.Contains(address) {
 				return false
 			}
 		}
 		return true
 	}
-	for _, prefix := range []netip.Prefix{netip.MustParsePrefix("fc00::/7"), netip.MustParsePrefix("2001:db8::/32")} {
+	for _, prefix := range reservedIPv6Prefixes {
 		if prefix.Contains(address) {
 			return false
 		}
@@ -361,8 +413,44 @@ func (p *Prober) isDead(apex string) bool {
 
 func (p *Prober) markDead(apex string) {
 	p.deadMu.Lock()
+	if len(p.deadApex) >= maxDeadApexEntries {
+		clear(p.deadApex)
+	}
 	p.deadApex[apex] = struct{}{}
 	p.deadMu.Unlock()
+}
+
+func (p *Prober) getCached(host string) ([]netip.Addr, bool) {
+	if p.cacheTTL <= 0 {
+		return nil, false
+	}
+	now := time.Now()
+	p.cacheMu.RLock()
+	entry, ok := p.cache[host]
+	p.cacheMu.RUnlock()
+	if !ok || now.After(entry.expiresAt) {
+		return nil, false
+	}
+	out := make([]netip.Addr, len(entry.addrs))
+	copy(out, entry.addrs)
+	return out, true
+}
+
+func (p *Prober) putCached(host string, addrs []netip.Addr) {
+	if p.cacheTTL <= 0 || len(addrs) == 0 {
+		return
+	}
+	copied := make([]netip.Addr, len(addrs))
+	copy(copied, addrs)
+	p.cacheMu.Lock()
+	if len(p.cache) >= maxCacheEntries {
+		clear(p.cache)
+	}
+	p.cache[host] = dnsCacheEntry{
+		addrs:     copied,
+		expiresAt: time.Now().Add(p.cacheTTL),
+	}
+	p.cacheMu.Unlock()
 }
 
 func apexFor(hostname string) string {

@@ -3,6 +3,7 @@ package evaluate
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -571,5 +572,105 @@ func TestEvaluateSameBackendFingerprints(t *testing.T) {
 	}
 	if ev.CustomLogoURL != "https://oss.example.com/brand/logo.png" || ev.NoticeHash == "" || ev.PlanSetHash == "" || ev.CarPoolHash == "" {
 		t.Fatalf("missing hashes/logo: logo=%q notice=%q plan=%q car=%q", ev.CustomLogoURL, ev.NoticeHash, ev.PlanSetHash, ev.CarPoolHash)
+	}
+}
+
+func TestEvaluateFastCircuitUnrelatedJSONAndDouble403(t *testing.T) {
+	fJSON := &mockFetcher{
+		responses: map[string]FetchResponse{
+			"/frontend-api/getConfig": {StatusCode: 200, Kind: KindOK, Body: []byte(`{"status":"healthy","uptime":12345}`)},
+		},
+	}
+	res, err := Evaluate(context.Background(), fJSON, "api.unrelated.example", "https://api.unrelated.example")
+	if err != nil {
+		t.Fatalf("Evaluate returned error: %v", err)
+	}
+	if res.Verdict != VerdictUnknown || res.Reason != "negative_fast_circuit_json" {
+		t.Fatalf("got (%s, %s), want (Unknown, negative_fast_circuit_json)", res.Verdict, res.Reason)
+	}
+	if len(fJSON.calls) != 1 {
+		t.Fatalf("expected 1 call on unrelated JSON fast-circuit, got %v", fJSON.calls)
+	}
+
+	f403 := &mockFetcher{
+		responses: map[string]FetchResponse{
+			"/frontend-api/getConfig":      {StatusCode: 403, Kind: KindOK, Body: []byte("Forbidden")},
+			"/frontend-api/getLoginConfig": {StatusCode: 403, Kind: KindOK, Body: []byte("Forbidden")},
+		},
+	}
+	res403, err := Evaluate(context.Background(), f403, "blocked2.example", "https://blocked2.example")
+	if err != nil {
+		t.Fatalf("Evaluate 403 returned error: %v", err)
+	}
+	if res403.Verdict != VerdictBlocked {
+		t.Fatalf("got verdict %s, want Blocked", res403.Verdict)
+	}
+	if len(f403.calls) != 2 {
+		t.Fatalf("expected early Blocked stop after 2 calls, got %v", f403.calls)
+	}
+}
+
+type concurrentMockFetcher struct {
+	mu        sync.Mutex
+	responses map[string]FetchResponse
+	calls     []string
+}
+
+func (c *concurrentMockFetcher) SupportsConcurrentFetch() bool { return true }
+
+func (c *concurrentMockFetcher) Fetch(_ context.Context, path string, _ bool) (FetchResponse, error) {
+	c.mu.Lock()
+	c.calls = append(c.calls, path)
+	resp, ok := c.responses[path]
+	c.mu.Unlock()
+	if ok {
+		return resp, nil
+	}
+	return FetchResponse{StatusCode: 404, Kind: KindOK, Body: []byte("not found")}, nil
+}
+
+func (c *concurrentMockFetcher) PostJSON(ctx context.Context, path string, _ []byte) (FetchResponse, error) {
+	return c.Fetch(ctx, path, true)
+}
+
+func TestEvaluateConcurrentConfirmedEnrichment(t *testing.T) {
+	f := &concurrentMockFetcher{
+		responses: map[string]FetchResponse{
+			"/frontend-api/getConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"backendVersion":"20261127140856","isEnableRegister":1,"isAuth":1}}`),
+			},
+			"/frontend-api/getLoginConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"theme":"laike","isEnableRegister":1}}`),
+			},
+			"/frontend-api/getOfficialStatus": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"chatgptStatus":"正常运行","claudeStatus":"正常运行","claudeCodeStatus":"正常运行","grokStatus":"正常运行"}}`),
+			},
+			"/frontend-api/getSubType": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":[{"id":1,"name":"Pro","money":99,"validDays":30,"detail":"[{"name":"chatgpt","isMax":1}]"}]}`),
+			},
+			"/frontend-api/carpage": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"list":[{"carID":"c1","isPro":1,"status":1,"usage":{"deep_research":1}}]}}`),
+			},
+		},
+	}
+	res, err := Evaluate(context.Background(), f, "fast.example.com", "https://fast.example.com")
+	if err != nil {
+		t.Fatalf("Evaluate concurrent returned error: %v", err)
+	}
+	if res.Verdict != VerdictPublicPurchaseCandidate {
+		t.Fatalf("got verdict %s, want PublicPurchaseCandidate", res.Verdict)
+	}
+	if res.Evidence.Theme != "laike" || !res.Evidence.OfficialStatusHit || res.Evidence.ChatGPTTier != "Pro" || res.Evidence.ChatGPTProCarOnline != 1 {
+		t.Fatalf("unexpected concurrent enrichment evidence: %+v", res.Evidence)
 	}
 }

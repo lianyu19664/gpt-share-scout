@@ -2,6 +2,7 @@ package model
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,6 +78,36 @@ func (w *JSONLZstdWriter) Write(ctx context.Context, candidate Candidate) error 
 	}
 	if n != len(record) {
 		return fmt.Errorf("write zstd jsonl record: %w", io.ErrShortWrite)
+	}
+	w.wrote = true
+	return nil
+}
+
+// WriteRaw appends a pre-encoded JSONL record without re-marshaling.
+func (w *JSONLZstdWriter) WriteRaw(ctx context.Context, line []byte) error {
+	if err := contextError(ctx); err != nil {
+		return fmt.Errorf("write raw zstd jsonl record: %w", err)
+	}
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return nil
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return fmt.Errorf("write raw zstd jsonl record: %w", os.ErrClosed)
+	}
+
+	n, err := w.buffer.Write(trimmed)
+	if err != nil {
+		return fmt.Errorf("write raw zstd jsonl record: %w", err)
+	}
+	if n != len(trimmed) {
+		return fmt.Errorf("write raw zstd jsonl record: %w", io.ErrShortWrite)
+	}
+	if err := w.buffer.WriteByte('\n'); err != nil {
+		return fmt.Errorf("write raw zstd jsonl newline: %w", err)
 	}
 	w.wrote = true
 	return nil
@@ -211,6 +242,72 @@ func (r *JSONLZstdReader) Next(ctx context.Context, candidate *Candidate) (bool,
 		return false, fmt.Errorf("scan zstd jsonl input %q: %w", r.path, err)
 	}
 	return false, nil
+}
+
+// NextRaw returns the next non-empty raw JSONL record without decoding it.
+// The returned slice is only valid until the next call to Next or NextRaw.
+func (r *JSONLZstdReader) NextRaw(ctx context.Context) ([]byte, bool, error) {
+	if err := contextError(ctx); err != nil {
+		return nil, false, fmt.Errorf("read raw zstd jsonl record: %w", err)
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, false, fmt.Errorf("read raw zstd jsonl record: %w", os.ErrClosed)
+	}
+
+	for r.scanner.Scan() {
+		if err := contextError(ctx); err != nil {
+			return nil, false, fmt.Errorf("read raw zstd jsonl record: %w", err)
+		}
+		line := r.scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		return line, true, nil
+	}
+	if err := r.scanner.Err(); err != nil {
+		return nil, false, fmt.Errorf("scan zstd jsonl input %q: %w", r.path, err)
+	}
+	return nil, false, nil
+}
+
+var hostnameKeyBytes = []byte(`"hostname"`)
+
+// ExtractJSONHostname extracts an unescaped "hostname" string field directly
+// from a raw JSONL byte slice to avoid full json.Unmarshal on skipped rows.
+// Returns ("", false) when the field is absent or contains JSON escape sequences,
+// allowing the caller to fall back to json.Unmarshal.
+func ExtractJSONHostname(line []byte) (string, bool) {
+	idx := bytes.Index(line, hostnameKeyBytes)
+	if idx < 0 {
+		return "", false
+	}
+	i := idx + len(hostnameKeyBytes)
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] != ':' {
+		return "", false
+	}
+	i++
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] != '"' {
+		return "", false
+	}
+	start := i + 1
+	for j := start; j < len(line); j++ {
+		if line[j] == '\\' {
+			return "", false
+		}
+		if line[j] == '"' {
+			return string(line[start:j]), true
+		}
+	}
+	return "", false
 }
 
 // Close releases the Zstandard decoder and underlying file descriptor. It is

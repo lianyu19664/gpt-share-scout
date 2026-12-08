@@ -128,11 +128,39 @@ func (s *Store) Close() error {
 // SaveResult records a finished evaluation. VerdictUnknown is never persisted
 // into results; VerdictWAF is persisted unless skipWAF is true. In all cases
 // the hostname is marked scanned and cleared from probe_jobs.
+// RetryRequest describes one transient probe failure to batch-persist into probe_jobs.
+type RetryRequest struct {
+	Hostname   string
+	Origin     string
+	Attempt    int
+	RetryAfter time.Duration
+	Cause      error
+}
+
 // SaveResultsBatch persists a batch of evaluation results in a single SQLite
 // transaction using prepared statements to maximize write throughput.
 func (s *Store) SaveResultsBatch(ctx context.Context, items []evaluate.Result, skipWAF bool) error {
+	return s.SaveResultsBatchOpts(ctx, items, skipWAF, false)
+}
+
+// SaveResultsBatchOpts persists a batch of evaluation results in a single SQLite
+// transaction. When skipProgress is true (stateless non-resume runs), Unknown
+// results and scan_progress/probe_jobs bookkeeping writes are skipped completely.
+func (s *Store) SaveResultsBatchOpts(ctx context.Context, items []evaluate.Result, skipWAF, skipProgress bool) error {
 	if len(items) == 0 {
 		return nil
+	}
+	if skipProgress {
+		hasStorable := false
+		for _, res := range items {
+			if res.Verdict != evaluate.VerdictUnknown && !(skipWAF && res.Verdict == evaluate.VerdictWAF) {
+				hasStorable = true
+				break
+			}
+		}
+		if !hasStorable {
+			return nil
+		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -163,19 +191,22 @@ ON CONFLICT(hostname) DO UPDATE SET
 	}
 	defer func() { _ = stmtRes.Close() }()
 
-	stmtDel, err := tx.PrepareContext(ctx, `DELETE FROM probe_jobs WHERE hostname = ?;`)
-	if err != nil {
-		return fmt.Errorf("prepare delete retry job: %w", err)
-	}
-	defer func() { _ = stmtDel.Close() }()
+	var stmtDel, stmtProg *sql.Stmt
+	if !skipProgress {
+		stmtDel, err = tx.PrepareContext(ctx, `DELETE FROM probe_jobs WHERE hostname = ?;`)
+		if err != nil {
+			return fmt.Errorf("prepare delete retry job: %w", err)
+		}
+		defer func() { _ = stmtDel.Close() }()
 
-	stmtProg, err := tx.PrepareContext(ctx, `
+		stmtProg, err = tx.PrepareContext(ctx, `
 INSERT INTO scan_progress (hostname, completed_at) VALUES (?, ?)
 ON CONFLICT(hostname) DO UPDATE SET completed_at = excluded.completed_at;`)
-	if err != nil {
-		return fmt.Errorf("prepare mark scanned: %w", err)
+		if err != nil {
+			return fmt.Errorf("prepare mark scanned: %w", err)
+		}
+		defer func() { _ = stmtProg.Close() }()
 	}
-	defer func() { _ = stmtProg.Close() }()
 
 	for _, res := range items {
 		shouldStore := res.Verdict != evaluate.VerdictUnknown && !(skipWAF && res.Verdict == evaluate.VerdictWAF)
@@ -191,16 +222,88 @@ ON CONFLICT(hostname) DO UPDATE SET completed_at = excluded.completed_at;`)
 				return fmt.Errorf("upsert result %s: %w", res.Hostname, err)
 			}
 		}
-		if _, err := stmtDel.ExecContext(ctx, res.Hostname); err != nil {
-			return fmt.Errorf("clear retry job %s: %w", res.Hostname, err)
-		}
-		if _, err := stmtProg.ExecContext(ctx, res.Hostname, now); err != nil {
-			return fmt.Errorf("mark scanned %s: %w", res.Hostname, err)
+		if !skipProgress {
+			if _, err := stmtDel.ExecContext(ctx, res.Hostname); err != nil {
+				return fmt.Errorf("clear retry job %s: %w", res.Hostname, err)
+			}
+			if _, err := stmtProg.ExecContext(ctx, res.Hostname, now); err != nil {
+				return fmt.Errorf("mark scanned %s: %w", res.Hostname, err)
+			}
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit save batch (%d rows): %w", len(items), err)
+	}
+	tx = nil
+	return nil
+}
+
+// ScheduleRetriesBatch persists a batch of transient retry requests in one SQLite transaction.
+func (s *Store) ScheduleRetriesBatch(ctx context.Context, items []RetryRequest) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin retry batch tx: %w", err)
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	const upsertJob = `
+INSERT INTO probe_jobs (hostname, origin, attempt, next_retry_at, last_error, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(hostname) DO UPDATE SET
+	origin = excluded.origin,
+	attempt = excluded.attempt,
+	next_retry_at = excluded.next_retry_at,
+	last_error = excluded.last_error,
+	updated_at = excluded.updated_at;`
+
+	stmtUpsert, err := tx.PrepareContext(ctx, upsertJob)
+	if err != nil {
+		return fmt.Errorf("prepare upsert retry job: %w", err)
+	}
+	defer func() { _ = stmtUpsert.Close() }()
+
+	stmtDel, err := tx.PrepareContext(ctx, `DELETE FROM probe_jobs WHERE hostname = ?;`)
+	if err != nil {
+		return fmt.Errorf("prepare delete exhausted retry job: %w", err)
+	}
+	defer func() { _ = stmtDel.Close() }()
+
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339)
+	for _, item := range items {
+		if item.Attempt >= MaxRetryAttempts {
+			if _, err := stmtDel.ExecContext(ctx, item.Hostname); err != nil {
+				return fmt.Errorf("delete exhausted retry job %s: %w", item.Hostname, err)
+			}
+			continue
+		}
+		delay := item.RetryAfter
+		if delay <= 0 {
+			delay = time.Duration(1<<item.Attempt) * 2 * time.Second
+			if IsWindowsNoBufs(item.Cause) && delay < 5*time.Second {
+				delay = 5 * time.Second
+			}
+		}
+		nextAt := now.Add(delay).Format(time.RFC3339)
+		lastErr := ""
+		if item.Cause != nil {
+			lastErr = item.Cause.Error()
+		}
+		if _, err := stmtUpsert.ExecContext(ctx, item.Hostname, item.Origin, item.Attempt+1, nextAt, lastErr, nowStr); err != nil {
+			return fmt.Errorf("schedule retry %s: %w", item.Hostname, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit retry batch (%d rows): %w", len(items), err)
 	}
 	tx = nil
 	return nil

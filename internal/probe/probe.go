@@ -29,13 +29,30 @@ import (
 const (
 	defaultGlobalConcurrency = 256
 	defaultPerIPConcurrency  = 2
+	perIPShardCount          = 4096
 	defaultConnectTimeout    = 1500 * time.Millisecond
 	defaultRequestTimeout    = 4 * time.Second
 	fastTruncateLimit        = 4 * 1024
 	maxBodyLimit             = 512 * 1024
 	wildcardDenyTTL          = 900 * time.Second
+	maxWildcardDenyEntries   = 65536
 	proberUserAgent          = "gpt-share-scout-prober/1.0"
 )
+
+// ErrPermanentSession marks deterministic session setup failures (e.g. invalid
+// origin or non-public IP literal) that should not be scheduled for retry.
+var ErrPermanentSession = errors.New("permanent session setup failure")
+
+// IsPermanentSessionError reports whether err is a deterministic DNS or session
+// setup failure that will not succeed on retry.
+func IsPermanentSessionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrPermanentSession) || dns.IsPermanentError(err)
+}
+
+type sessionCtxKey struct{}
 
 // Config controls concurrency, DNS resolution, and safety limits for Client.
 type Config struct {
@@ -59,19 +76,21 @@ func DefaultConfig() Config {
 	}
 }
 
-// Client manages shared concurrency pools, DNS resolution, CDN exemptions, and
-// wildcard suppression across all host sessions.
+// Client manages shared concurrency pools, transport, DNS resolution, CDN
+// exemptions, and wildcard suppression across all host sessions.
 type Client struct {
 	cfg          Config
 	dnsProber    *dns.Prober
+	dialer       *net.Dialer
+	transport    *http.Transport
 	globalSem    chan struct{}
-	perIPShards  [256]chan struct{}
+	perIPShards  [perIPShardCount]chan struct{}
 	wildcardMu   sync.Mutex
 	wildcardDeny map[string]time.Time
 	cdnPrefixes  []netip.Prefix
 }
 
-// NewClient constructs a production probing client.
+// NewClient constructs a production probing client with a shared HTTP transport.
 func NewClient(cfg Config) (*Client, error) {
 	if cfg.GlobalConcurrency <= 0 {
 		cfg.GlobalConcurrency = defaultGlobalConcurrency
@@ -96,6 +115,7 @@ func NewClient(cfg Config) (*Client, error) {
 	c := &Client{
 		cfg:          cfg,
 		dnsProber:    prober,
+		dialer:       &net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 15 * time.Second},
 		globalSem:    make(chan struct{}, cfg.GlobalConcurrency),
 		wildcardDeny: make(map[string]time.Time),
 		cdnPrefixes:  defaultCDNPrefixes(),
@@ -103,7 +123,29 @@ func NewClient(cfg Config) (*Client, error) {
 	for i := range c.perIPShards {
 		c.perIPShards[i] = make(chan struct{}, cfg.PerIPConcurrency)
 	}
+	maxIdle := cfg.GlobalConcurrency * 2
+	if maxIdle < 256 {
+		maxIdle = 256
+	}
+	c.transport = &http.Transport{
+		Proxy:                 nil,
+		DialContext:           c.dialPinned,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          maxIdle,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       15 * time.Second,
+		TLSHandshakeTimeout:   cfg.ConnectTimeout,
+		ResponseHeaderTimeout: cfg.RequestTimeout,
+		TLSClientConfig:       cfg.TLSClientConfig,
+	}
 	return c, nil
+}
+
+// Close releases idle connections held by the shared client transport.
+func (c *Client) Close() {
+	if c != nil && c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
 }
 
 // IsWildcardSuppressed reports whether the apex domain is currently suppressed.
@@ -126,8 +168,19 @@ func (c *Client) IsWildcardSuppressed(hostname string) bool {
 // Callers must never invoke this for WAFChallenge responses.
 func (c *Client) SuppressWildcard(hostname string) {
 	apex := apexDomain(hostname)
+	now := time.Now()
 	c.wildcardMu.Lock()
-	c.wildcardDeny[apex] = time.Now().Add(wildcardDenyTTL)
+	if len(c.wildcardDeny) >= maxWildcardDenyEntries {
+		for k, exp := range c.wildcardDeny {
+			if now.After(exp) {
+				delete(c.wildcardDeny, k)
+			}
+		}
+		if len(c.wildcardDeny) >= maxWildcardDenyEntries {
+			clear(c.wildcardDeny)
+		}
+	}
+	c.wildcardDeny[apex] = now.Add(wildcardDenyTTL)
 	c.wildcardMu.Unlock()
 }
 
@@ -150,7 +203,6 @@ type Session struct {
 	mu         sync.RWMutex
 	pinned     map[string][]netip.Addr
 	httpClient *http.Client
-	transport  *http.Transport
 }
 
 // NewSession resolves and pins the initial hostname and returns a Fetcher session.
@@ -161,10 +213,10 @@ func (c *Client) NewSession(ctx context.Context, hostname, origin string) (*Sess
 	}
 	parsed, err := url.Parse(rawOrigin)
 	if err != nil {
-		return nil, fmt.Errorf("invalid target origin %q: %w", rawOrigin, err)
+		return nil, fmt.Errorf("%w: invalid target origin %q: %w", ErrPermanentSession, rawOrigin, err)
 	}
 	if parsed.Host == "" {
-		return nil, fmt.Errorf("invalid target origin %q: empty host", rawOrigin)
+		return nil, fmt.Errorf("%w: invalid target origin %q: empty host", ErrPermanentSession, rawOrigin)
 	}
 	host := strings.ToLower(parsed.Hostname())
 	addrs, err := c.resolveHost(ctx, host)
@@ -177,34 +229,19 @@ func (c *Client) NewSession(ctx context.Context, hostname, origin string) (*Sess
 		apex:    apexDomain(host),
 		pinned:  map[string][]netip.Addr{host: addrs},
 	}
-
-	dialer := &net.Dialer{Timeout: c.cfg.ConnectTimeout, KeepAlive: 15 * time.Second}
-	tr := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           s.dialPinned(dialer),
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          4,
-		MaxIdleConnsPerHost:   2,
-		IdleConnTimeout:       15 * time.Second,
-		TLSHandshakeTimeout:   c.cfg.ConnectTimeout,
-		ResponseHeaderTimeout: c.cfg.RequestTimeout,
-		TLSClientConfig:       c.cfg.TLSClientConfig,
-	}
-	s.transport = tr
 	s.httpClient = &http.Client{
-		Transport:     tr,
+		Transport:     c.transport,
 		Timeout:       c.cfg.RequestTimeout,
 		CheckRedirect: s.checkRedirect,
 	}
 	return s, nil
 }
 
-// Close releases idle connections held by the session transport.
-func (s *Session) Close() {
-	if s != nil && s.transport != nil {
-		s.transport.CloseIdleConnections()
-	}
-}
+// Close is retained for caller symmetry; idle connections are managed by the shared Client transport.
+func (s *Session) Close() {}
+
+// SupportsConcurrentFetch advertises that Session is safe for concurrent HTTP/2 requests.
+func (s *Session) SupportsConcurrentFetch() bool { return true }
 
 // NonCDNOriginIP returns the primary pinned IP if it is not a known shared CDN range.
 func (s *Session) NonCDNOriginIP() string {
@@ -250,6 +287,7 @@ func (s *Session) doRequest(ctx context.Context, method, reqPath string, payload
 
 	reqCtx, cancel := context.WithTimeout(ctx, s.client.cfg.RequestTimeout)
 	defer cancel()
+	reqCtx = context.WithValue(reqCtx, sessionCtxKey{}, s)
 
 	var bodyReader io.Reader
 	if len(payload) > 0 {
@@ -337,39 +375,41 @@ func (c *Client) perIPSemaphore(addr netip.Addr) chan struct{} {
 	h := fnv.New32a()
 	b := addr.Unmap().As16()
 	_, _ = h.Write(b[:])
-	return c.perIPShards[h.Sum32()&255]
+	return c.perIPShards[h.Sum32()&(perIPShardCount-1)]
 }
 
-func (s *Session) dialPinned(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("split host port %q: %w", addr, err)
-		}
-		host = strings.ToLower(host)
-		s.mu.RLock()
-		addrs := s.pinned[host]
-		s.mu.RUnlock()
-		if len(addrs) == 0 {
-			return nil, fmt.Errorf("host %q not pinned in session", host)
-		}
-		var lastErr error
-		for _, ip := range addrs {
-			if !s.client.cfg.AllowLoopback && !dns.IsPublicUnicast(ip) {
-				lastErr = fmt.Errorf("blocked non-public address %s", ip)
-				continue
-			}
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		if lastErr == nil {
-			lastErr = errors.New("no pinned addresses available")
-		}
-		return nil, lastErr
+func (c *Client) dialPinned(ctx context.Context, network, addr string) (net.Conn, error) {
+	sess, _ := ctx.Value(sessionCtxKey{}).(*Session)
+	if sess == nil {
+		return nil, fmt.Errorf("dial %q: missing pinned probe session", addr)
 	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("split host port %q: %w", addr, err)
+	}
+	host = strings.ToLower(host)
+	sess.mu.RLock()
+	addrs := sess.pinned[host]
+	sess.mu.RUnlock()
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("host %q not pinned in session", host)
+	}
+	var lastErr error
+	for _, ip := range addrs {
+		if !c.cfg.AllowLoopback && !dns.IsPublicUnicast(ip) {
+			lastErr = fmt.Errorf("blocked non-public address %s", ip)
+			continue
+		}
+		conn, dialErr := c.dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no pinned addresses available")
+	}
+	return nil, lastErr
 }
 
 func (s *Session) checkRedirect(req *http.Request, via []*http.Request) error {
@@ -400,7 +440,7 @@ func (c *Client) resolveHost(ctx context.Context, host string) ([]netip.Addr, er
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ip = ip.Unmap()
 		if !c.cfg.AllowLoopback && !dns.IsPublicUnicast(ip) {
-			return nil, fmt.Errorf("non-public IP literal %s", ip)
+			return nil, fmt.Errorf("%w: non-public IP literal %s", ErrPermanentSession, ip)
 		}
 		return []netip.Addr{ip}, nil
 	}
@@ -418,7 +458,7 @@ func (c *Client) resolveHost(ctx context.Context, host string) ([]netip.Addr, er
 		}
 	}
 	if len(valid) == 0 {
-		return nil, fmt.Errorf("no public addresses for %s", host)
+		return nil, fmt.Errorf("%w: no public addresses for %s", ErrPermanentSession, host)
 	}
 	return valid, nil
 }

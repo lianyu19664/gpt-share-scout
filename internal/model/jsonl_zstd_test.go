@@ -121,3 +121,51 @@ func TestJSONLZstdReaderMissingFile(t *testing.T) {
 		t.Fatalf("expected wrapped not-exist error, got %v", err)
 	}
 }
+
+func TestExtractJSONHostnameAndRawRoundTrip(t *testing.T) {
+	cases := []struct {
+		line string
+		want string
+		ok   bool
+	}{
+		{`{"hostname":"ai.example.com","origin":"https://ai.example.com"}`, "ai.example.com", true},
+		{`{"origin":"https://x.test","hostname" : "sub-1.gpt.io"}`, "sub-1.gpt.io", true},
+		{`{"hostname":"escaped\u002eexample.com"}`, "", false},
+		{`{"origin":"https://no-host.example.com"}`, "", false},
+	}
+	for _, tc := range cases {
+		got, ok := ExtractJSONHostname([]byte(tc.line))
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("ExtractJSONHostname(%s) = (%q, %v), want (%q, %v)", tc.line, got, ok, tc.want, tc.ok)
+		}
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "raw.jsonl.zst")
+	ctx := context.Background()
+	w, err := NewJSONLZstdWriter(ctx, path)
+	if err != nil {
+		t.Fatalf("NewJSONLZstdWriter: %v", err)
+	}
+	raw1 := `{"hostname":"one.ai.test","origin":"https://one.ai.test"}`
+	if err := w.WriteRaw(ctx, []byte(raw1)); err != nil {
+		t.Fatalf("WriteRaw: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close writer: %v", err)
+	}
+	r, err := NewJSONLZstdReader(ctx, path)
+	if err != nil {
+		t.Fatalf("NewJSONLZstdReader: %v", err)
+	}
+	line, ok, err := r.NextRaw(ctx)
+	if err != nil || !ok {
+		t.Fatalf("NextRaw = (%q, %v, %v), want ok", string(line), ok, err)
+	}
+	if string(line) != raw1 {
+		t.Fatalf("got raw %q, want %q", string(line), raw1)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatalf("Close reader: %v", err)
+	}
+}

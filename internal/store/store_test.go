@@ -123,3 +123,39 @@ func TestStoreRetryQueueAndWSAENOBUFS(t *testing.T) {
 		t.Fatalf("expected exhausted retry to return queued=false, got queued=%v err=%v", queued, err)
 	}
 }
+
+func TestStoreStatelessSkipProgressAndBatchRetries(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "stateless.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	err = st.SaveResultsBatchOpts(ctx, []evaluate.Result{
+		{Hostname: "noise.example", Origin: "https://noise.example", Verdict: evaluate.VerdictUnknown},
+		{Hostname: "hit.example", Origin: "https://hit.example", Verdict: evaluate.VerdictPublicPurchaseCandidate},
+	}, true, true)
+	if err != nil {
+		t.Fatalf("SaveResultsBatchOpts: %v", err)
+	}
+	scanned, err := st.IsScanned(ctx, "noise.example")
+	if err != nil || scanned {
+		t.Fatalf("expected noise.example not recorded in scan_progress when skipProgress=true, got (%v, %v)", scanned, err)
+	}
+
+	err = st.ScheduleRetriesBatch(ctx, []RetryRequest{
+		{Hostname: "r1.example", Origin: "https://r1.example", Attempt: 0, RetryAfter: 1 * time.Second, Cause: errors.New("timeout")},
+		{Hostname: "r2.example", Origin: "https://r2.example", Attempt: MaxRetryAttempts, Cause: errors.New("exhausted")},
+	})
+	if err != nil {
+		t.Fatalf("ScheduleRetriesBatch: %v", err)
+	}
+	due, err := st.ListDueRetries(ctx, time.Now().UTC().Add(10*time.Second), 10)
+	if err != nil {
+		t.Fatalf("ListDueRetries: %v", err)
+	}
+	if len(due) != 1 || due[0].Hostname != "r1.example" || due[0].Attempt != 1 {
+		t.Fatalf("unexpected due retries: %+v", due)
+	}
+}

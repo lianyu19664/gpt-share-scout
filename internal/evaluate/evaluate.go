@@ -13,6 +13,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -68,6 +69,12 @@ type JSONPoster interface {
 // for same-backend clustering.
 type OriginIPProvider interface {
 	NonCDNOriginIP() string
+}
+
+// ConcurrentFetcher is an optional extension indicating that Fetch/PostJSON
+// calls are safe to issue concurrently over a shared HTTP/2 connection.
+type ConcurrentFetcher interface {
+	SupportsConcurrentFetch() bool
 }
 
 // TransientError signals a retryable transport or rate-limit failure.
@@ -228,6 +235,10 @@ func Evaluate(ctx context.Context, fetcher Fetcher, hostname, origin string) (Re
 		if obj, decErr := DecodeStrictJSONObject(resp1.Body); decErr == nil {
 			if parseConfigPayload(obj, &res.Evidence) {
 				identityConfirmed = true
+			} else if isUnrelatedJSON(obj, resp1.Body) {
+				res.Verdict = VerdictUnknown
+				res.Reason = "negative_fast_circuit_json"
+				return res, nil
 			}
 		} else if shouldFastCircuit(resp1.Body) {
 			res.Verdict = VerdictUnknown
@@ -238,6 +249,14 @@ func Evaluate(ctx context.Context, fetcher Fetcher, hostname, origin string) (Re
 		res.Verdict = VerdictUnknown
 		res.Reason = "negative_fast_circuit"
 		return res, nil
+	}
+
+	// Fast path: once Step 1 confirms target identity on a concurrent-safe
+	// HTTP/2 session, multiplex Steps 2/4/5/6 in parallel and merge deterministically.
+	if identityConfirmed {
+		if cf, ok := fetcher.(ConcurrentFetcher); ok && cf.SupportsConcurrentFetch() {
+			return enrichConfirmedConcurrent(ctx, fetcher, res), nil
+		}
 	}
 
 	// Step 2: GET /frontend-api/getLoginConfig.
@@ -258,6 +277,11 @@ func Evaluate(ctx context.Context, fetcher Fetcher, hostname, origin string) (Re
 		return finalizeAfterPartial(res, identityConfirmed, accessBlocked, blockReason, &TransientError{Kind: resp2.Kind, RetryAfter: resp2.RetryAfter})
 	}
 	if resp2.StatusCode == 403 || resp2.StatusCode == 451 {
+		if accessBlocked && !identityConfirmed {
+			res.Verdict = VerdictBlocked
+			res.Reason = defaultReason(blockReason, fmt.Sprintf("http_%d", resp2.StatusCode))
+			return res, nil
+		}
 		accessBlocked = true
 		if blockReason == "" {
 			blockReason = fmt.Sprintf("http_%d", resp2.StatusCode)
@@ -445,22 +469,123 @@ func probeStaticFingerprints(ctx context.Context, fetcher Fetcher, ev *Evidence)
 	return false, "", nil
 }
 
-func shouldFastCircuit(body []byte) bool {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) > 0 && trimmed[0] == '{' {
+func enrichConfirmedConcurrent(ctx context.Context, fetcher Fetcher, res Result) Result {
+	type fetchOutcome struct {
+		resp FetchResponse
+		err  error
+	}
+	var (
+		loginOut  fetchOutcome
+		statusOut fetchOutcome
+		subOut    fetchOutcome
+		carOut    fetchOutcome
+		freeOut   fetchOutcome
+		wg        sync.WaitGroup
+	)
+
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		loginOut.resp, loginOut.err = fetcher.Fetch(ctx, "/frontend-api/getLoginConfig", true)
+	}()
+	go func() {
+		defer wg.Done()
+		statusOut.resp, statusOut.err = fetcher.Fetch(ctx, "/frontend-api/getOfficialStatus", true)
+	}()
+	go func() {
+		defer wg.Done()
+		subOut.resp, subOut.err = fetcher.Fetch(ctx, "/frontend-api/getSubType", true)
+	}()
+
+	poster, canPost := fetcher.(JSONPoster)
+	if canPost {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			carOut.resp, carOut.err = poster.PostJSON(ctx, "/frontend-api/carpage", []byte(`{"page":1,"size":200}`))
+		}()
+		if res.Evidence.HasFreeChatGPT {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				freeOut.resp, freeOut.err = poster.PostJSON(ctx, "/frontend-api/carpage?isPublicFleet=1", []byte(`{"page":1,"size":200}`))
+			}()
+		}
+	}
+	wg.Wait()
+
+	if loginOut.err == nil {
+		res.Evidence.HTTPStatusCodes = append(res.Evidence.HTTPStatusCodes, loginOut.resp.StatusCode)
+		if loginOut.resp.Kind == KindOK && loginOut.resp.StatusCode == 200 {
+			if obj, decErr := DecodeStrictJSONObject(loginOut.resp.Body); decErr == nil {
+				parseLoginConfigPayload(obj, &res.Evidence)
+			}
+		}
+	}
+	if statusOut.err == nil {
+		res.Evidence.HTTPStatusCodes = append(res.Evidence.HTTPStatusCodes, statusOut.resp.StatusCode)
+		if statusOut.resp.Kind == KindOK && statusOut.resp.StatusCode == 200 {
+			if obj, decErr := DecodeStrictJSONObject(statusOut.resp.Body); decErr == nil {
+				parseOfficialStatusPayload(obj, &res.Evidence)
+			}
+		}
+	}
+	if subOut.err == nil && subOut.resp.Kind == KindOK && subOut.resp.StatusCode == 200 {
+		res.Evidence.HTTPStatusCodes = append(res.Evidence.HTTPStatusCodes, subOut.resp.StatusCode)
+		if obj, decErr := DecodeStrictJSONObject(subOut.resp.Body); decErr == nil {
+			parseSubTypePayload(obj, &res.Evidence)
+		}
+	}
+	if canPost {
+		if carOut.err == nil && carOut.resp.Kind == KindOK && carOut.resp.StatusCode == 200 {
+			res.Evidence.HTTPStatusCodes = append(res.Evidence.HTTPStatusCodes, carOut.resp.StatusCode)
+			if obj, decErr := DecodeStrictJSONObject(carOut.resp.Body); decErr == nil {
+				parseCarpagePayload(obj, &res.Evidence, false)
+			}
+		}
+		if res.Evidence.HasFreeChatGPT && freeOut.err == nil && freeOut.resp.Kind == KindOK && freeOut.resp.StatusCode == 200 {
+			res.Evidence.HTTPStatusCodes = append(res.Evidence.HTTPStatusCodes, freeOut.resp.StatusCode)
+			if obj, decErr := DecodeStrictJSONObject(freeOut.resp.Body); decErr == nil {
+				parseCarpagePayload(obj, &res.Evidence, true)
+			}
+		}
+	}
+	if ipProv, ok := fetcher.(OriginIPProvider); ok {
+		res.Evidence.OriginIP = strings.TrimSpace(ipProv.NonCDNOriginIP())
+	}
+	return finalizeConfirmed(res)
+}
+
+func isUnrelatedJSON(obj map[string]any, body []byte) bool {
+	if _, hasCode := obj["code"]; hasCode {
 		return false
 	}
-	sample := trimmed
+	if _, hasData := obj["data"]; hasData {
+		return false
+	}
+	return !hasTargetKeyword(body)
+}
+
+func hasTargetKeyword(body []byte) bool {
+	sample := bytes.TrimSpace(body)
 	if len(sample) > 4096 {
 		sample = sample[:4096]
 	}
 	lower := strings.ToLower(string(sample))
 	for _, token := range []string{"gpt", "share", "laike", "pastel", "frontend-api"} {
 		if strings.Contains(lower, token) {
-			return false
+			return true
 		}
 	}
-	return true
+	return false
+}
+
+func shouldFastCircuit(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		return false
+	}
+	return !hasTargetKeyword(trimmed)
 }
 
 func parseConfigPayload(obj map[string]any, ev *Evidence) bool {

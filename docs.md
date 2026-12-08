@@ -203,3 +203,11 @@ gpt-share-scout/
 - **全量 CT 采集**：`batch-46151799062`（16 加密分卷，共 8.14 GiB，约 3.01 亿去重域名；`state-latest` 增量水位已就绪）。
 - **AI 白名单定向探测**：`probe.yml` 16 路并发 30 分 05 秒完成 5,559,617 条 AI 域名探测（过滤 98.15%），确认 77 个 `PublicPurchaseCandidate` 目标站。
 - **`v0.9.4` 深度核验与同后端去重**：77 个域名归因聚类为 **41 个独立后端**（含 18 个多域名镜像/分销集群），其中 **9 个独立后端经实测拥有在线且带真实余量的 ChatGPT Pro 车**（按 `1 ≤ validDays ≤ 45` 短期口径统计折合最低天价）。
+
+### 6.5 架构吞吐与内存稳定性优化（`v0.9.5`）
+面向剩余 2.95 亿全量域名的高并发探测与云端低成本运行，完成五项核心架构优化（零新增外部 Go 依赖）：
+1. **全局共享 HTTP Transport 与 4096 桶每 IP 限流（`internal/probe/probe.go`）**：将 `http.Transport` 提升至 `Client` 级全局复用，通过 `context.WithValue` 透传会话级 `pinned` IP 映射，在严格保持 DNS Pinning 与防重绑定边界的同时消除每域名创建/销毁 `Transport` 的 GC 抖动；将 `perIPShards` 从 `256` 扩容至 `4096` 桶并给 `wildcardDeny` 增加 `65,536` 条容量上限。
+2. **DNS 热路径零分配与有界缓存（`internal/dns/prober.go`）**：将 `IsPublicUnicast` 中的保留网段前缀提升为包级只读预编译切片，复用 `mdns.Client`，新增 `60s` TTL 有界正向缓存（上限 `65,536`）与 `deadApex` 上限保护（`131,072`），并导出 `IsPermanentError`。
+3. **存储层无状态零写入与异步批量重试（`internal/store/store.go`、`cmd/prober/main.go`）**：永久性 DNS/会话错误（`NXDOMAIN`/`DeadApex`/`NoPublicAddress` 等）不再进入 SQLite 重试队列；瞬态重试改为异步批量事务写入（`ScheduleRetriesBatch`）；云端 `--resume=false` 模式下自动启用 `skipProgress=true`，对占总量 99.9%+ 的 `Unknown` 批次实现零 SQLite 事务开销。
+4. **状态机前置熔断与已确认目标并发画像（`internal/evaluate/evaluate.go`）**：对无关 `200` JSON（无 `code`/`data` 且无目标词）和双 `403`/`451` 提前熔断；对 Step 1 确认身份的 `ConcurrentFetcher`（`*probe.Session`）在复用 HTTP/2 连接上并行拉取 `getLoginConfig`/`getOfficialStatus`/`getSubType`/`carpage` 并按确定性顺序归并证据。
+5. **零反序列化字节级预过滤（`internal/model/jsonl_zstd.go`、`cmd/prober/main.go`）**：新增 `NextRaw`、`WriteRaw` 与 `ExtractJSONHostname`，在 `prober run` 和 `prober filter` 中先按关键词白名单和分片索引过滤原始 JSONL 字节行，再按需反序列化，省去 75%～98% 无效 JSON 编解码 CPU 开销。
