@@ -36,6 +36,7 @@ const (
 	maxBodyLimit             = 512 * 1024
 	wildcardDenyTTL          = 900 * time.Second
 	maxWildcardDenyEntries   = 65536
+	wildcardTriggerThreshold = 12
 	proberUserAgent          = "gpt-share-scout-prober/1.0"
 )
 
@@ -79,15 +80,17 @@ func DefaultConfig() Config {
 // Client manages shared concurrency pools, transport, DNS resolution, CDN
 // exemptions, and wildcard suppression across all host sessions.
 type Client struct {
-	cfg          Config
-	dnsProber    *dns.Prober
-	dialer       *net.Dialer
-	transport    *http.Transport
-	globalSem    chan struct{}
-	perIPShards  [perIPShardCount]chan struct{}
-	wildcardMu   sync.Mutex
-	wildcardDeny map[string]time.Time
-	cdnPrefixes  []netip.Prefix
+	cfg           Config
+	dnsProber     *dns.Prober
+	dialer        *net.Dialer
+	transport     *http.Transport
+	globalSem     chan struct{}
+	perIPShards   [perIPShardCount]chan struct{}
+	wildcardMu    sync.Mutex
+	wildcardDeny  map[string]time.Time
+	wildcardHits  map[string]int
+	cdnPrefixesV4 []netip.Prefix
+	cdnPrefixesV6 []netip.Prefix
 }
 
 // NewClient constructs a production probing client with a shared HTTP transport.
@@ -112,13 +115,16 @@ func NewClient(cfg Config) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init probe DNS resolver: %w", err)
 	}
+	v4CDN, v6CDN := defaultCDNPrefixesSplit()
 	c := &Client{
-		cfg:          cfg,
-		dnsProber:    prober,
-		dialer:       &net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 15 * time.Second},
-		globalSem:    make(chan struct{}, cfg.GlobalConcurrency),
-		wildcardDeny: make(map[string]time.Time),
-		cdnPrefixes:  defaultCDNPrefixes(),
+		cfg:           cfg,
+		dnsProber:     prober,
+		dialer:        &net.Dialer{Timeout: cfg.ConnectTimeout, KeepAlive: 15 * time.Second},
+		globalSem:     make(chan struct{}, cfg.GlobalConcurrency),
+		wildcardDeny:  make(map[string]time.Time),
+		wildcardHits:  make(map[string]int),
+		cdnPrefixesV4: v4CDN,
+		cdnPrefixesV6: v6CDN,
 	}
 	for i := range c.perIPShards {
 		c.perIPShards[i] = make(chan struct{}, cfg.PerIPConcurrency)
@@ -184,10 +190,54 @@ func (c *Client) SuppressWildcard(hostname string) {
 	c.wildcardMu.Unlock()
 }
 
+// RecordNonTargetHost tracks repeated Unknown responses on the same (apex, non-CDN IP)
+// pair and suppresses noisy wildcard apexes after reaching wildcardTriggerThreshold.
+// Callers must never invoke this for WAF, Blocked, or confirmed target verdicts.
+func (c *Client) RecordNonTargetHost(hostname, nonCDNOriginIP string) {
+	if strings.TrimSpace(nonCDNOriginIP) == "" {
+		return
+	}
+	apex := apexDomain(hostname)
+	key := apex + "|" + nonCDNOriginIP
+	c.wildcardMu.Lock()
+	if len(c.wildcardHits) >= maxWildcardDenyEntries {
+		clear(c.wildcardHits)
+	}
+	c.wildcardHits[key]++
+	triggered := c.wildcardHits[key] >= wildcardTriggerThreshold
+	if triggered {
+		delete(c.wildcardHits, key)
+	}
+	c.wildcardMu.Unlock()
+	if triggered {
+		c.SuppressWildcard(hostname)
+	}
+}
+
+// ResetWildcardCounter clears suppression counters when an apex yields a real target or WAF.
+func (c *Client) ResetWildcardCounter(hostname, nonCDNOriginIP string) {
+	if strings.TrimSpace(nonCDNOriginIP) == "" {
+		return
+	}
+	apex := apexDomain(hostname)
+	key := apex + "|" + nonCDNOriginIP
+	c.wildcardMu.Lock()
+	delete(c.wildcardHits, key)
+	c.wildcardMu.Unlock()
+}
+
 // IsCDNAddress reports whether addr belongs to an exempt shared CDN CIDR.
 func (c *Client) IsCDNAddress(addr netip.Addr) bool {
 	addr = addr.Unmap()
-	for _, p := range c.cdnPrefixes {
+	if addr.Is4() {
+		for _, p := range c.cdnPrefixesV4 {
+			if p.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range c.cdnPrefixesV6 {
 		if p.Contains(addr) {
 			return true
 		}
@@ -553,6 +603,17 @@ func apexDomain(hostname string) string {
 		return eTLD
 	}
 	return h
+}
+
+func defaultCDNPrefixesSplit() (v4, v6 []netip.Prefix) {
+	for _, p := range defaultCDNPrefixes() {
+		if p.Addr().Is4() {
+			v4 = append(v4, p)
+		} else {
+			v6 = append(v6, p)
+		}
+	}
+	return v4, v6
 }
 
 func defaultCDNPrefixes() []netip.Prefix {

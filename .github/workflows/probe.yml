@@ -175,7 +175,13 @@ jobs:
     if: always() && needs.plan.result == 'success' && (needs.probe.result == 'success' || needs.probe.result == 'failure')
     runs-on: ubuntu-latest
     steps:
-      - name: Merge and deduplicate encrypted probe hits
+      - name: Download prober Linux binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ needs.plan.outputs.release_tag }}" --pattern "prober-linux-amd64" -O prober
+          chmod +x prober
+      - name: Merge, deduplicate, and cluster encrypted probe hits
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
@@ -193,50 +199,28 @@ jobs:
           fi
           for asset in "${enc_assets[@]}"; do
             gh release download "$PROBE_TAG" --pattern "$asset" --dir "$WORK_TMP/parts"
-            openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY \
-              -in "$WORK_TMP/parts/$asset" \
-              -out "$WORK_TMP/parts/${asset%.enc}"
-            rm -f "$WORK_TMP/parts/$asset"
           done
           batch_id="${BATCH_TAG#batch-}"
           merged_plain="$WORK_TMP/probe_results_${batch_id}.jsonl"
-          python3 - "$WORK_TMP/parts" "$merged_plain" << 'PY'
-          import glob, json, os, sys
-          from collections import Counter
-
-          parts_dir, out_path = sys.argv[1:3]
-          seen = {}
-          for path in sorted(glob.glob(os.path.join(parts_dir, "*.jsonl"))):
-              with open(path, "r", encoding="utf-8", errors="replace") as f:
-                  for line in f:
-                      line = line.strip()
-                      if not line:
-                          continue
-                      try:
-                          obj = json.loads(line)
-                          host = obj.get("hostname", "")
-                          if host and host not in seen:
-                              seen[host] = line
-                      except Exception:
-                          continue
-          verdicts = Counter()
-          with open(out_path, "w", encoding="utf-8") as out:
-              for host in sorted(seen):
-                  out.write(seen[host] + "\n")
-                  try:
-                      verdicts[json.loads(seen[host]).get("verdict", "unknown")] += 1
-                  except Exception:
-                      pass
-          print(f"Collected {len(seen)} unique non-Unknown hits: {dict(verdicts)}")
-          PY
+          clustered_csv="$WORK_TMP/probe_clustered_${batch_id}.csv"
+          pro_csv="$WORK_TMP/probe_unique_pro_${batch_id}.csv"
+          ./prober cluster \
+            --input "$WORK_TMP/parts" \
+            --out-merged "$merged_plain" \
+            --out-clustered "$clustered_csv" \
+            --out-pro "$pro_csv"
           out_enc="probe_results_${batch_id}.jsonl.enc"
+          clustered_enc="probe_clustered_${batch_id}.csv.enc"
+          pro_enc="probe_unique_pro_${batch_id}.csv.enc"
           openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$merged_plain" -out "$out_enc"
-          gh release upload "$PROBE_TAG" "$out_enc" --clobber
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$clustered_csv" -out "$clustered_enc"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$pro_csv" -out "$pro_enc"
+          gh release upload "$PROBE_TAG" "$out_enc" "$clustered_enc" "$pro_enc" --clobber
           if [[ "${PROBE_RESULT}" == "success" ]]; then
             for asset in "${enc_assets[@]}"; do
               gh release delete-asset "$PROBE_TAG" "$asset" --yes || true
             done
-            gh release edit "$PROBE_TAG" --prerelease=false --notes "Completed cloud probe for ${BATCH_TAG}. Decrypt ${out_enc} with ARTIFACT_KEY."
+            gh release edit "$PROBE_TAG" --prerelease=false --notes "Completed cloud probe for ${BATCH_TAG}. Decrypt ${out_enc}, ${clustered_enc}, or ${pro_enc} with ARTIFACT_KEY."
           else
             gh release edit "$PROBE_TAG" --prerelease=true --notes "Partial cloud probe for ${BATCH_TAG} (probe=${PROBE_RESULT}); intermediate hit shards preserved for resume."
           fi

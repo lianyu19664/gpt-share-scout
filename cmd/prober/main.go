@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"gpt-share-scout/internal/cluster"
 	"gpt-share-scout/internal/evaluate"
 	"gpt-share-scout/internal/model"
 	"gpt-share-scout/internal/probe"
@@ -50,8 +51,10 @@ func run(ctx context.Context, args []string) error {
 		return runUI(ctx, args[1:])
 	case "filter":
 		return runFilter(ctx, args[1:])
+	case "cluster":
+		return runCluster(ctx, args[1:])
 	case "help", "--help", "-h":
-		fmt.Println("usage: prober <run|export|ui|filter> [flags]")
+		fmt.Println("usage: prober <run|export|ui|filter|cluster> [flags]")
 		return nil
 	default:
 		return fmt.Errorf("unknown subcommand %q\n%w", args[0], usageError())
@@ -59,7 +62,7 @@ func run(ctx context.Context, args []string) error {
 }
 
 func usageError() error {
-	return errors.New("usage: prober <run|export|ui|filter> [flags]")
+	return errors.New("usage: prober <run|export|ui|filter|cluster> [flags]")
 }
 
 func runUI(ctx context.Context, args []string) error {
@@ -216,6 +219,7 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 				})
 				continue
 			}
+			originIP := sess.NonCDNOriginIP()
 			res, evalErr := evaluate.Evaluate(ctx, sess, item.hostname, item.origin)
 			sess.Close()
 			if tracker != nil {
@@ -236,6 +240,11 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 				}
 				recordErr(evalErr)
 				continue
+			}
+			if res.Verdict == evaluate.VerdictUnknown {
+				client.RecordNonTargetHost(item.hostname, originIP)
+			} else {
+				client.ResetWildcardCounter(item.hostname, originIP)
 			}
 			saveCh <- res
 		}
@@ -439,21 +448,78 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 		}
 	}
 
+	close(jobs)
+	wg.Wait()
+	close(retryCh)
+	retryWG.Wait()
+
+	// Run a clean post-flush retry pass for transient jobs already due.
 	if ctx.Err() == nil {
-		due, dueErr := st.ListDueRetries(ctx, time.Now().UTC(), pCfg.GlobalConcurrency)
+		due, dueErr := st.ListDueRetries(ctx, time.Now().UTC(), pCfg.GlobalConcurrency*2)
 		if dueErr != nil {
 			recordErr(dueErr)
-		} else {
+		} else if len(due) > 0 {
+			retryJobs := make(chan workItem, len(due))
 			for _, job := range due {
-				select {
-				case jobs <- workItem{hostname: job.Hostname, origin: job.Origin, attempt: job.Attempt}:
-				case <-ctx.Done():
-				}
+				retryJobs <- workItem{hostname: job.Hostname, origin: job.Origin, attempt: job.Attempt}
+			}
+			close(retryJobs)
+			var postRetriesMu sync.Mutex
+			var postRetries []store.RetryRequest
+			rWorkers := pCfg.GlobalConcurrency
+			if rWorkers > len(due) {
+				rWorkers = len(due)
+			}
+			var rWG sync.WaitGroup
+			for i := 0; i < rWorkers; i++ {
+				rWG.Add(1)
+				go func() {
+					defer rWG.Done()
+					for item := range retryJobs {
+						if ctx.Err() != nil {
+							return
+						}
+						sess, sessErr := client.NewSession(ctx, item.hostname, item.origin)
+						if sessErr != nil {
+							if probe.IsPermanentSessionError(sessErr) {
+								permDNSSkipped.Add(1)
+								continue
+							}
+							postRetriesMu.Lock()
+							postRetries = append(postRetries, store.RetryRequest{
+								Hostname: item.hostname, Origin: item.origin, Attempt: item.attempt, Cause: sessErr,
+							})
+							postRetriesMu.Unlock()
+							continue
+						}
+						res, evalErr := evaluate.Evaluate(ctx, sess, item.hostname, item.origin)
+						sess.Close()
+						if evalErr != nil {
+							var tErr *evaluate.TransientError
+							if errors.As(evalErr, &tErr) {
+								postRetriesMu.Lock()
+								postRetries = append(postRetries, store.RetryRequest{
+									Hostname: item.hostname, Origin: item.origin, Attempt: item.attempt, RetryAfter: tErr.RetryAfter, Cause: tErr,
+								})
+								postRetriesMu.Unlock()
+							} else {
+								recordErr(evalErr)
+							}
+							continue
+						}
+						saveCh <- res
+					}
+				}()
+			}
+			rWG.Wait()
+			if len(postRetries) > 0 && ctx.Err() == nil {
+				recordErr(st.ScheduleRetriesBatch(ctx, postRetries))
 			}
 		}
 	}
 
-	shutdownWorkers()
+	close(saveCh)
+	saveWG.Wait()
 	if matcher != nil {
 		fmt.Printf("keyword filter %q: matched=%d skipped=%d dispatched=%d perm_dns_skipped=%d\n",
 			cfg.KeywordFilter, matchedByKeyword, skippedByKeyword, dispatched, permDNSSkipped.Load())
@@ -645,5 +711,74 @@ func runFilter(ctx context.Context, args []string) (retErr error) {
 		}
 	}
 	fmt.Printf("filter %q: matched=%d skipped=%d out=%s\n", *keywordFilter, matched, skipped, filepath.Clean(*outPath))
+	return nil
+}
+
+func runCluster(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("cluster", flag.ContinueOnError)
+	inputPath := flags.String("input", "", "input probe results file, directory, or glob pattern (.jsonl / .jsonl.enc)")
+	decryptKey := flags.String("decrypt-key", "", "AES-256-CBC passphrase for .enc input (defaults to ARTIFACT_KEY env)")
+	verdict := flags.String("verdict", string(evaluate.VerdictPublicPurchaseCandidate), "verdict filter for clustering (empty=PublicPurchaseCandidate, *=all)")
+	outMerged := flags.String("out-merged", "", "optional output path for deduplicated merged JSONL")
+	outClustered := flags.String("out-clustered", "", "optional output path for full same-backend clustered CSV")
+	outPro := flags.String("out-pro", "", "optional output path for deduplicated unique-backend online-Pro-car CSV")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if strings.TrimSpace(*inputPath) == "" {
+		return errors.New("prober cluster: --input is required")
+	}
+	files, err := cluster.ResolveInputFiles(*inputPath)
+	if err != nil {
+		return fmt.Errorf("resolve cluster inputs: %w", err)
+	}
+	records, totalRows, err := cluster.ReadRecords(ctx, files, *decryptKey)
+	if err != nil {
+		return err
+	}
+	groups := cluster.BuildClusters(records, *verdict)
+	summary := cluster.ComputeSummary(totalRows, records, groups)
+
+	writeFile := func(path string, fn func(io.Writer) error) (retErr error) {
+		f, createErr := os.Create(filepath.Clean(path))
+		if createErr != nil {
+			return fmt.Errorf("create %q: %w", path, createErr)
+		}
+		defer func() {
+			if closeErr := f.Close(); closeErr != nil && retErr == nil {
+				retErr = fmt.Errorf("close %q: %w", path, closeErr)
+			}
+		}()
+		return fn(f)
+	}
+
+	if strings.TrimSpace(*outMerged) != "" {
+		if err := writeFile(*outMerged, func(w io.Writer) error {
+			return cluster.WriteMergedJSONL(w, records)
+		}); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(*outClustered) != "" {
+		if err := writeFile(*outClustered, func(w io.Writer) error {
+			return cluster.WriteClusteredCSV(w, groups)
+		}); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(*outPro) != "" {
+		if err := writeFile(*outPro, func(w io.Writer) error {
+			return cluster.WriteUniqueProCSV(w, groups)
+		}); err != nil {
+			return err
+		}
+	}
+
+	fmt.Printf("cluster complete: input_rows=%d unique_hosts=%d clustered=%d unique_backends=%d pro_backends=%d online_pro_backends=%d verdicts=%v\n",
+		summary.InputRows, summary.UniqueHosts, summary.ClusteredHosts, summary.UniqueBackends,
+		summary.ProBackends, summary.OnlineProBackend, summary.VerdictCounts)
 	return nil
 }

@@ -6,8 +6,8 @@
 
 | 层次 | 入口与运行环境 | 职责边界 | 当前状态 | 
 | ----- | ----- | ----- | ----- | 
-| **云端基础设施层（阶段 1～3）** | `cmd/harvester`（Linux 静态二进制，GitHub Actions） | 纯基础设施级 ETL：CZDS Zone 清洗、Static CT 证书提取、跨分片去重与公网 DNS 探活；**绝不包含业务指纹或业务 HTTP 请求** | 已实现并在 GitHub Actions 闭环验证 | 
-| **边缘业务探测层（阶段 4）** | `cmd/prober`（Windows 静态二进制，本地桌面端） | 拉取云端交付包，执行低侵入、遵守防护边界的 5 步 HTTPS 探测，识别 `jurieo/gpt-share-server` 目标服务并按五态模型落库导出 | 开发中（当前重点） | 
+| **云端基础设施层（阶段 1～3）** | `cmd/harvester`（Linux 静态二进制，GitHub Actions） | 纯基础设施级 ETL：CZDS Zone 清洗（Binary Fuse Filter）、Static CT 证书提取与按 Apex 16 路并行流式去重直出；**绝不包含业务指纹或业务 HTTP 请求** | 已在 GitHub Actions 生产闭环（v0.9.6） | 
+| **云端/边缘探测与聚类层（阶段 4）** | `cmd/prober`（Linux / Windows 静态二进制，云端 Actions + 本地 Web UI） | 流式解密拉取交付包，执行低侵入六步 HTTPS 探测、五态模型落库、同后端并查集聚类与精选 Pro 车清单导出 | 已在云端与本地双模生产闭环（v0.9.6） | 
 
 ### 核心技术选型原则
 
@@ -211,3 +211,9 @@ gpt-share-scout/
 3. **存储层无状态零写入与异步批量重试（`internal/store/store.go`、`cmd/prober/main.go`）**：永久性 DNS/会话错误（`NXDOMAIN`/`DeadApex`/`NoPublicAddress` 等）不再进入 SQLite 重试队列；瞬态重试改为异步批量事务写入（`ScheduleRetriesBatch`）；云端 `--resume=false` 模式下自动启用 `skipProgress=true`，对占总量 99.9%+ 的 `Unknown` 批次实现零 SQLite 事务开销。
 4. **状态机前置熔断与已确认目标并发画像（`internal/evaluate/evaluate.go`）**：对无关 `200` JSON（无 `code`/`data` 且无目标词）和双 `403`/`451` 提前熔断；对 Step 1 确认身份的 `ConcurrentFetcher`（`*probe.Session`）在复用 HTTP/2 连接上并行拉取 `getLoginConfig`/`getOfficialStatus`/`getSubType`/`carpage` 并按确定性顺序归并证据。
 5. **零反序列化字节级预过滤（`internal/model/jsonl_zstd.go`、`cmd/prober/main.go`）**：新增 `NextRaw`、`WriteRaw` 与 `ExtractJSONHostname`，在 `prober run` 和 `prober filter` 中先按关键词白名单和分片索引过滤原始 JSONL 字节行，再按需反序列化，省去 75%～98% 无效 JSON 编解码 CPU 开销。
+
+### 6.6 全链路流式化与原生聚类闭环（`v0.9.6`）
+1. **原生同后端聚类与精选导出子命令（`internal/cluster`、`prober cluster`）**：内置并查集（Union-Find）同源归因引擎（基于 `car_pool_hash`/`plan_set_hash`/`turnstile_site_key`/`faka_url`/`custom_logo_url`/`notice_hash`/`origin_ip`），透明流式解密 `.jsonl.enc` 分片并一次性产出合并去重 JSONL、全量同后端聚类 CSV 与在线 Pro 车去重精选 CSV；`.github/workflows/probe.yml` `collect` 阶段已全面切换为直接调用 `prober cluster`，移除手工与内联 Python 脚本。
+2. **`harvester finalize` 零临时 CSV 管道直出（`cmd/harvester/main.go`）**：将 `inspectParquetColumns` 提升至桶循环外仅执行一次，并通过 `duckdb -csv` 的 `stdout` 管道直接流式写入 `.jsonl.zst`，消除多 GB 未压缩临时 CSV 的磁盘写读放大。
+3. **泛解析自动抑制与 IPv4/IPv6 分组 CDN 匹配（`internal/probe/probe.go`、`cmd/prober/main.go`）**：按 IPv4/IPv6 拆分 CDN CIDR 匹配表减半热路径遍历；落地 `RecordNonTargetHost`/`ResetWildcardCounter`，仅在同一 `(apex, 非 CDN IP)` 连续出现 `≥12` 个非目标 `Unknown` 子域时自动抑制 `900s`（绝不误伤共享 CDN 或 WAF 站点）。
+4. **重试排空时序修复（`cmd/prober/main.go`）**：主扫描阶段先关闭 `jobs`/`retryCh` 并等待全部异步重试批次落库后，再触发 `ListDueRetries` 独立重试轮次，彻底修复首轮瞬态重试尚未刷盘即查询的时序缺陷。
