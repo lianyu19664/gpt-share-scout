@@ -30,7 +30,7 @@ on:
       concurrency:
         description: 'Concurrent HTTPS probes per runner'
         required: false
-        default: '1024'
+        default: '1536'
         type: string
       max_hosts:
         description: 'Maximum hosts per sub-shard (0 = unlimited, useful for smoke tests)'

@@ -211,6 +211,9 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 					permDNSSkipped.Add(1)
 					continue
 				}
+				if skipProgress {
+					continue
+				}
 				enqueueRetry(store.RetryRequest{
 					Hostname: item.hostname,
 					Origin:   item.origin,
@@ -229,13 +232,15 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 			if evalErr != nil {
 				var tErr *evaluate.TransientError
 				if errors.As(evalErr, &tErr) {
-					enqueueRetry(store.RetryRequest{
-						Hostname:   item.hostname,
-						Origin:     item.origin,
-						Attempt:    item.attempt,
-						RetryAfter: tErr.RetryAfter,
-						Cause:      tErr,
-					})
+					if !skipProgress || tErr.Kind == evaluate.KindRateLimited {
+						enqueueRetry(store.RetryRequest{
+							Hostname:   item.hostname,
+							Origin:     item.origin,
+							Attempt:    item.attempt,
+							RetryAfter: tErr.RetryAfter,
+							Cause:      tErr,
+						})
+					}
 					continue
 				}
 				recordErr(evalErr)

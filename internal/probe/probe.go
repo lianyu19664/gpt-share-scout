@@ -28,10 +28,10 @@ import (
 
 const (
 	defaultGlobalConcurrency = 256
-	defaultPerIPConcurrency  = 2
+	defaultPerIPConcurrency  = 8
 	perIPShardCount          = 4096
 	defaultConnectTimeout    = 1500 * time.Millisecond
-	defaultRequestTimeout    = 4 * time.Second
+	defaultRequestTimeout    = 3 * time.Second
 	fastTruncateLimit        = 4 * 1024
 	maxBodyLimit             = 512 * 1024
 	wildcardDenyTTL          = 900 * time.Second
@@ -640,6 +640,9 @@ func defaultCDNPrefixes() []netip.Prefix {
 		"64.252.64.0/18", "65.8.0.0/16", "65.9.0.0/17", "99.84.0.0/16",
 		"99.86.0.0/16", "108.156.0.0/14", "130.176.0.0/16", "143.204.0.0/16",
 		"144.220.0.0/16", "205.251.192.0/19",
+		// Shared hosting / edge platforms (GitHub Pages, Vercel, Netlify, Shopify, Google Front End)
+		"185.199.108.0/22", "76.76.21.0/24", "75.2.60.0/24", "99.83.190.0/24",
+		"23.227.38.0/24", "142.250.0.0/15", "172.217.0.0/16", "216.58.192.0/19",
 	}
 	prefixes := make([]netip.Prefix, 0, len(cidrs))
 	for _, raw := range cidrs {

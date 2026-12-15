@@ -290,7 +290,15 @@ func Evaluate(ctx context.Context, fetcher Fetcher, hostname, origin string) (Re
 		if obj, decErr := DecodeStrictJSONObject(resp2.Body); decErr == nil {
 			if parseLoginConfigPayload(obj, &res.Evidence) {
 				identityConfirmed = true
+			} else if !identityConfirmed && !accessBlocked && isUnrelatedJSON(obj, resp2.Body) {
+				res.Verdict = VerdictUnknown
+				res.Reason = "negative_fast_circuit_step2_json"
+				return res, nil
 			}
+		} else if !identityConfirmed && !accessBlocked && shouldFastCircuit(resp2.Body) {
+			res.Verdict = VerdictUnknown
+			res.Reason = "negative_fast_circuit_step2"
+			return res, nil
 		}
 	}
 
@@ -580,12 +588,26 @@ func hasTargetKeyword(body []byte) bool {
 	return false
 }
 
+func hasNonJSONTargetMarker(body []byte) bool {
+	sample := bytes.TrimSpace(body)
+	if len(sample) > 4096 {
+		sample = sample[:4096]
+	}
+	lower := strings.ToLower(string(sample))
+	for _, token := range []string{"laike", "pastel", "frontend-api", "shareai", "xyhelper", "chatgpt-share", "carpage"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldFastCircuit(body []byte) bool {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
 		return false
 	}
-	return !hasTargetKeyword(trimmed)
+	return !hasNonJSONTargetMarker(trimmed)
 }
 
 func parseConfigPayload(obj map[string]any, ev *Evidence) bool {
