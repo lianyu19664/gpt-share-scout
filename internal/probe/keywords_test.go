@@ -18,6 +18,8 @@ func TestKeywordMatcherAIWhitelist(t *testing.T) {
 		"ai.example.org",
 		"my-ai.site",
 		"coolapp.ai",
+		"COOLAPP.AI.",
+		"ai",
 		"chat.mydomain.net",
 		"claude.proxy.top",
 		"deepseek-api.shop",
@@ -46,6 +48,8 @@ func TestKeywordMatcherAIWhitelist(t *testing.T) {
 		"faka-shop.cn",
 		"codex.example.dev",
 		"manus.example.com",
+		"sharegpt.example.com",
+		"aichat-hub.example.org",
 	}
 	for _, host := range shouldMatch {
 		if !m.Match(host) {
@@ -54,6 +58,8 @@ func TestKeywordMatcherAIWhitelist(t *testing.T) {
 	}
 
 	shouldSkip := []string{
+		"",
+		"   ",
 		"mail.example.com",
 		"china.example.org",
 		"daily-news.com",
@@ -86,5 +92,20 @@ func TestKeywordMatcherCustomSpec(t *testing.T) {
 	}
 	if m.Match("html.example.com") {
 		t.Fatal("2-char token 'ml' must not substring-match 'html'")
+	}
+}
+
+func TestACMatcherOverlappingPatterns(t *testing.T) {
+	t.Parallel()
+	m := NewKeywordMatcher("ab, bcde, cdef, def")
+	for _, host := range []string{"xxabyy.com", "zzdef.net", "12bcde34.org", "cdef.io"} {
+		if !m.Match(host) {
+			t.Errorf("expected AC matcher to match %q", host)
+		}
+	}
+	for _, host := range []string{"acdf.com", "bdce.org", "xyz.net"} {
+		if m.Match(host) {
+			t.Errorf("expected AC matcher to skip %q", host)
+		}
 	}
 }

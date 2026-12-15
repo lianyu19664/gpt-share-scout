@@ -388,6 +388,13 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 			if !ok {
 				break
 			}
+			if shardTotal > 1 {
+				match := rowIndex%shardTotal == shardIndex
+				rowIndex++
+				if !match {
+					continue
+				}
+			}
 			var cand model.Candidate
 			var decoded bool
 			host, fastOK := model.ExtractJSONHostname(rawLine)
@@ -411,13 +418,6 @@ func executeProbe(ctx context.Context, cfg ui.RunConfig, tracker *ui.Tracker) (r
 				matchedByKeyword++
 				if tracker != nil {
 					tracker.RecordKeywordMatch()
-				}
-			}
-			if shardTotal > 1 {
-				match := rowIndex%shardTotal == shardIndex
-				rowIndex++
-				if !match {
-					continue
 				}
 			}
 			if cfg.Resume {

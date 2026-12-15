@@ -63,11 +63,91 @@ var DefaultAIExactTokens = map[string]struct{}{
 	"o3":       {},
 }
 
+type acNode struct {
+	next  [256]int32
+	fail  int32
+	match bool
+}
+
+// acMatcher is a compiled Aho-Corasick DFA that checks whether a string
+// contains any pattern in a single O(len(s)) pass with zero allocations.
+type acMatcher struct {
+	nodes []acNode
+}
+
+func newACMatcher(patterns []string) *acMatcher {
+	if len(patterns) == 0 {
+		return nil
+	}
+	nodes := make([]acNode, 1, len(patterns)*4)
+	inserted := false
+	for _, p := range patterns {
+		if p == "" {
+			continue
+		}
+		inserted = true
+		cur := int32(0)
+		for i := 0; i < len(p); i++ {
+			b := p[i]
+			nxt := nodes[cur].next[b]
+			if nxt == 0 {
+				nxt = int32(len(nodes))
+				nodes = append(nodes, acNode{})
+				nodes[cur].next[b] = nxt
+			}
+			cur = nxt
+		}
+		nodes[cur].match = true
+	}
+	if !inserted {
+		return nil
+	}
+
+	queue := make([]int32, 0, len(nodes))
+	for b := 0; b < 256; b++ {
+		if nxt := nodes[0].next[b]; nxt != 0 {
+			nodes[nxt].fail = 0
+			queue = append(queue, nxt)
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		u := queue[head]
+		f := nodes[u].fail
+		if nodes[f].match {
+			nodes[u].match = true
+		}
+		for b := 0; b < 256; b++ {
+			v := nodes[u].next[b]
+			if v != 0 {
+				nodes[v].fail = nodes[f].next[b]
+				queue = append(queue, v)
+			} else {
+				nodes[u].next[b] = nodes[f].next[b]
+			}
+		}
+	}
+	return &acMatcher{nodes: nodes}
+}
+
+func (a *acMatcher) containsAny(s string) bool {
+	if a == nil || len(a.nodes) == 0 {
+		return false
+	}
+	state := int32(0)
+	for i := 0; i < len(s); i++ {
+		state = a.nodes[state].next[s[i]]
+		if a.nodes[state].match {
+			return true
+		}
+	}
+	return false
+}
+
 // KeywordMatcher filters hostnames using either the built-in AI whitelist
 // ("ai") or a custom comma-separated keyword list. A nil matcher accepts all
 // hostnames (full-scan mode).
 type KeywordMatcher struct {
-	substrings  []string
+	ac          *acMatcher
 	exactTokens map[string]struct{}
 }
 
@@ -82,35 +162,38 @@ func NewKeywordMatcher(spec string) *KeywordMatcher {
 	}
 	if trimmed == "ai" {
 		return &KeywordMatcher{
-			substrings:  DefaultAIKeywordSubstrings,
+			ac:          newACMatcher(DefaultAIKeywordSubstrings),
 			exactTokens: DefaultAIExactTokens,
 		}
 	}
-	m := &KeywordMatcher{
-		exactTokens: make(map[string]struct{}),
-	}
+	var substrings []string
+	exactTokens := make(map[string]struct{})
 	for _, raw := range strings.Split(trimmed, ",") {
 		tok := strings.TrimSpace(raw)
 		if tok == "" {
 			continue
 		}
 		if tok == "ai" {
-			m.substrings = append(m.substrings, DefaultAIKeywordSubstrings...)
+			substrings = append(substrings, DefaultAIKeywordSubstrings...)
 			for k := range DefaultAIExactTokens {
-				m.exactTokens[k] = struct{}{}
+				exactTokens[k] = struct{}{}
 			}
 			continue
 		}
 		if len(tok) <= 2 {
-			m.exactTokens[tok] = struct{}{}
+			exactTokens[tok] = struct{}{}
 		} else {
-			m.substrings = append(m.substrings, tok)
+			substrings = append(substrings, tok)
 		}
 	}
-	if len(m.substrings) == 0 && len(m.exactTokens) == 0 {
+	ac := newACMatcher(substrings)
+	if ac == nil && len(exactTokens) == 0 {
 		return nil
 	}
-	return m
+	return &KeywordMatcher{
+		ac:          ac,
+		exactTokens: exactTokens,
+	}
 }
 
 // Match reports whether hostname matches the keyword whitelist.
@@ -122,27 +205,38 @@ func (m *KeywordMatcher) Match(hostname string) bool {
 	if h == "" {
 		return false
 	}
-	for _, sub := range m.substrings {
-		if strings.Contains(h, sub) {
-			return true
-		}
+	if m.ac != nil && m.ac.containsAny(h) {
+		return true
 	}
 	if len(m.exactTokens) > 0 {
-		labels := strings.Split(h, ".")
-		limit := len(labels)
-		if limit > 1 && labels[limit-1] != "ai" {
-			limit--
+		lastDot := strings.LastIndexByte(h, '.')
+		scanEnd := len(h)
+		if lastDot >= 0 && h[lastDot+1:] != "ai" {
+			scanEnd = lastDot
 		}
-		for _, label := range labels[:limit] {
-			if _, ok := m.exactTokens[label]; ok {
-				return true
-			}
-			if strings.ContainsRune(label, '-') {
-				for _, part := range strings.Split(label, "-") {
-					if _, ok := m.exactTokens[part]; ok {
+		start := 0
+		for i := 0; i <= scanEnd; i++ {
+			if i == scanEnd || h[i] == '.' {
+				label := h[start:i]
+				if len(label) > 0 {
+					if _, ok := m.exactTokens[label]; ok {
 						return true
 					}
+					if strings.IndexByte(label, '-') >= 0 {
+						pStart := 0
+						for j := 0; j <= len(label); j++ {
+							if j == len(label) || label[j] == '-' {
+								if j > pStart {
+									if _, ok := m.exactTokens[label[pStart:j]]; ok {
+										return true
+									}
+								}
+								pStart = j + 1
+							}
+						}
+					}
 				}
+				start = i + 1
 			}
 		}
 	}

@@ -33,9 +33,6 @@ jobs:
   pack:
     runs-on: ubuntu-latest
     steps:
-      - name: Free runner disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
-
       - name: Resolve prober release tag and download binary
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
