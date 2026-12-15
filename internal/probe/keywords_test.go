@@ -97,8 +97,8 @@ func TestKeywordMatcherCustomSpec(t *testing.T) {
 
 func TestACMatcherOverlappingPatterns(t *testing.T) {
 	t.Parallel()
-	m := NewKeywordMatcher("ab, bcde, cdef, def")
-	for _, host := range []string{"xxabyy.com", "zzdef.net", "12bcde34.org", "cdef.io"} {
+	m := NewKeywordMatcher("abc, bcde, cdef, def")
+	for _, host := range []string{"xxabcyy.com", "zzdef.net", "12bcde34.org", "cdef.io"} {
 		if !m.Match(host) {
 			t.Errorf("expected AC matcher to match %q", host)
 		}
