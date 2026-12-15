@@ -18,8 +18,8 @@ import (
 )
 
 // RuleBaseline identifies the active fingerprint baseline verified against
-// jurieo/gpt-share-server:20261127140856.
-const RuleBaseline = "gpt-share-20261127140856-v8"
+// jurieo/gpt-share-server:20261215175424.
+const RuleBaseline = "gpt-share-20261215175424-v9"
 
 // Verdict is the final five-state classification for a probed hostname.
 type Verdict string
@@ -182,10 +182,15 @@ var (
 	knownListJSHashes = map[string]struct{}{
 		"ec022d83a443230577f0903562f98ccce286e7b562b0e460336e79dc6d57c5e4": {}, // 20261104115846
 		"3f39a66ab7ece6cdbb55f3358a769bde5b70abdc846dd188372daa5706781ed9": {}, // 20261127140856
+		"cb01f7533225dc3ecf461e3b2daa3368204c25144e4b811241865b7db9e4cb7c": {}, // 20261215175424
+	}
+	knownPastelHTMLHashes = map[string]struct{}{
+		"9277510bd493faf64e281aa5d83634805feb2801f60e5c0a7af17b4b6a056e59": {}, // 20261215175424
 	}
 	knownLaikeHTMLHashes = map[string]struct{}{
 		"76bd767c1146e6f0693e951e87508aa8a933bd7bb590f4bee98acbd5494db22f": {}, // 20261104115846
 		"6f400a9c9e8a50be425d0fef4ca8be40b461374c760f461839efe8939785488e": {}, // 20261127140856
+		"771aaadad864df56e48259b5e4458367d4ddf42b0923ca18afa81d4da2727e72": {}, // 20261215175424 (legacy)
 	}
 	knownLogoSVGHash = "f6005b450af4155139c4d8ff7c0d996042249f7a4cff6ed03a0617677f9d6bba"
 	validStatusEnums = map[string]struct{}{
@@ -417,7 +422,43 @@ func finalizeAfterPartial(res Result, confirmed, blocked bool, blockReason strin
 }
 
 func probeStaticFingerprints(ctx context.Context, fetcher Fetcher, ev *Evidence) (hit bool, wafReason string, err error) {
-	// 3a. /laike/index.html (structural + multi-version hash)
+	// 3a. /pastel/index.html (primary SPA in 202612+ builds where /laike/ is removed)
+	respPastel, err := fetcher.Fetch(ctx, "/pastel/index.html", false)
+	if err != nil {
+		return false, "", &TransientError{Kind: KindNetworkError, Err: err}
+	}
+	ev.HTTPStatusCodes = append(ev.HTTPStatusCodes, respPastel.StatusCode)
+	if respPastel.Kind == KindWAFChallenge {
+		return false, defaultReason(respPastel.Reason, "waf_challenge"), nil
+	}
+	if respPastel.Kind == KindOK && respPastel.StatusCode == 200 {
+		bodyStr := string(respPastel.Body)
+		sum := sha256Hex(respPastel.Body)
+		if _, ok := knownPastelHTMLHashes[sum]; ok {
+			ev.MatchedSignals = append(ev.MatchedSignals, "static:pastel_index_hash")
+			return true, "", nil
+		}
+		if strings.Contains(bodyStr, "/pastel/logo.svg") && strings.Contains(bodyStr, "/pastel/assets/") {
+			ev.MatchedSignals = append(ev.MatchedSignals, "static:pastel_index_structure")
+			return true, "", nil
+		}
+	}
+
+	// 3b. /pastel/logo.svg (stable 454-byte icon hash across builds)
+	respPastelLogo, err := fetcher.Fetch(ctx, "/pastel/logo.svg", false)
+	if err != nil {
+		return false, "", &TransientError{Kind: KindNetworkError, Err: err}
+	}
+	ev.HTTPStatusCodes = append(ev.HTTPStatusCodes, respPastelLogo.StatusCode)
+	if respPastelLogo.Kind == KindWAFChallenge {
+		return false, defaultReason(respPastelLogo.Reason, "waf_challenge"), nil
+	}
+	if respPastelLogo.Kind == KindOK && respPastelLogo.StatusCode == 200 && len(respPastelLogo.Body) == 454 && sha256Hex(respPastelLogo.Body) == knownLogoSVGHash {
+		ev.MatchedSignals = append(ev.MatchedSignals, "static:pastel_logo_hash")
+		return true, "", nil
+	}
+
+	// 3c. /laike/index.html (legacy structural + multi-version hash)
 	respHTML, err := fetcher.Fetch(ctx, "/laike/index.html", false)
 	if err != nil {
 		return false, "", &TransientError{Kind: KindNetworkError, Err: err}
@@ -626,7 +667,12 @@ func parseConfigPayload(obj map[string]any, ev *Evidence) bool {
 		matched = true
 	}
 	proprietaryKeys := 0
-	for _, key := range []string{"chatgptNotice", "claudeNotice", "grokNotice", "geminiNotice", "mjNotice", "insiteBuy", "isEnableMailRegister", "isEnabledQuickStart", "systemNotice"} {
+	for _, key := range []string{
+		"chatgptNotice", "claudeNotice", "grokNotice", "geminiNotice", "mjNotice",
+		"insiteBuy", "isEnableMailRegister", "isEnabledQuickStart", "systemNotice",
+		"vibeCodeNotice", "vibeCodingMenuName", "isBuyCrossChat", "isShowPastelUsageDetail",
+		"isEnabledProCarList", "isEnableFreeChatgpt", "chatgptMenuName", "siteMenuConfig", "themeAuth",
+	} {
 		if _, ok := data[key]; ok {
 			proprietaryKeys++
 		}
@@ -641,7 +687,10 @@ func parseConfigPayload(obj map[string]any, ev *Evidence) bool {
 	if asBool(data["isEnableRegister"]) || asBool(data["isEnableMailRegister"]) || asBool(data["isEnabledQuickStart"]) {
 		ev.RegistrationOpen = true
 	}
-	if asBool(data["insiteBuy"]) || asBool(data["isEnabledPay"]) || asBool(data["isEnablePay"]) {
+	if asBool(data["insiteBuy"]) || asBool(data["isEnabledPay"]) || asBool(data["isEnablePay"]) ||
+		asBool(data["isEnabledChatBuySub"]) ||
+		strings.TrimSpace(asString(data["payType"])) != "" ||
+		strings.TrimSpace(asString(data["payssionMethod"])) != "" {
 		ev.PaymentOpen = true
 	}
 	if faka, ok := data["fakaUrl"].(string); ok && strings.TrimSpace(faka) != "" {
@@ -729,6 +778,8 @@ func parseConfigPayload(obj map[string]any, ev *Evidence) bool {
 		{"isEnableGoogleLogin", "google"},
 		{"isEnableQQLogin", "qq"},
 		{"isEnableLinuxDo", "linuxdo"},
+		{"isEnableLinuxDoLogin", "linuxdo"},
+		{"isEnableTelegramLogin", "telegram"},
 	}
 	for _, of := range oauthFlags {
 		if asBool(data[of.key]) {
@@ -752,11 +803,26 @@ func parseLoginConfigPayload(obj map[string]any, ev *Evidence) bool {
 			matched = true
 		}
 	}
+	if ver, ok := data["backendVersion"].(string); ok && isFourteenDigitTimestamp(ver) {
+		if ev.BackendVersion == "" {
+			ev.BackendVersion = ver
+		}
+		ev.MatchedSignals = appendUnique(ev.MatchedSignals, "api:getLoginConfig:backendVersion")
+		matched = true
+	}
 	if _, hasSiteLogo := data["siteLogo"]; hasSiteLogo {
 		if _, hasWechat := data["isEnabledWechat"]; hasWechat {
 			ev.MatchedSignals = append(ev.MatchedSignals, "api:getLoginConfig:fields")
 			matched = true
 		}
+	}
+	if ev.SiteName == "" {
+		if siteName, ok := data["siteName"].(string); ok && strings.TrimSpace(siteName) != "" {
+			ev.SiteName = strings.TrimSpace(siteName)
+		}
+	}
+	if asBool(data["isProxy"]) {
+		ev.IsProxy = true
 	}
 	if asBool(data["isEnableRegister"]) || asBool(data["isEnableMailRegister"]) || asBool(data["isEnabledQuickStart"]) {
 		ev.RegistrationOpen = true
@@ -831,6 +897,7 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 		planHasChatGPT := false
 		planHasPlus := false
 		planHasPro := false
+		detailHadChatGPT := false
 
 		// 1. Parse structured per-service detail array (JSON string or already decoded array).
 		details := parseSubTypeDetail(plan["detail"])
@@ -846,6 +913,7 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 				ev.AuthorizedProducts = appendUnique(ev.AuthorizedProducts, svcName)
 				if svcName == "chatgpt" {
 					planHasChatGPT = true
+					detailHadChatGPT = true
 					if asBool(d["isPlus"]) {
 						planHasPlus = true
 					}
@@ -869,7 +937,10 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 			}
 		}
 
-		// 2. Fallback / supplement from top-level subType CSV + top-level isPlus/isMax flags.
+		// 2. Fallback from top-level subType CSV + top-level isPlus/isMax flags.
+		// When structured detail[] already declares the chatgpt service entry, trust detail[]
+		// exclusively so stale legacy top-level flags (e.g. isChatgptPro=1 on Plus plans)
+		// cannot misclassify a Plus plan as Pro.
 		for _, tok := range strings.Split(asString(plan["subType"]), ",") {
 			svcName := strings.ToLower(strings.TrimSpace(tok))
 			if svcName == "" {
@@ -878,11 +949,13 @@ func parseSubTypePayload(obj map[string]any, ev *Evidence) {
 			ev.AuthorizedProducts = appendUnique(ev.AuthorizedProducts, svcName)
 			if svcName == "chatgpt" {
 				planHasChatGPT = true
-				if asBool(plan["isPlus"]) {
-					planHasPlus = true
-				}
-				if asBool(plan["isMax"]) || asBool(plan["isPro"]) || asBool(plan["isChatgptPro"]) {
-					planHasPro = true
+				if !detailHadChatGPT {
+					if asBool(plan["isPlus"]) {
+						planHasPlus = true
+					}
+					if asBool(plan["isMax"]) || asBool(plan["isPro"]) || asBool(plan["isChatgptPro"]) {
+						planHasPro = true
+					}
 				}
 			}
 		}
@@ -1095,7 +1168,7 @@ func normalizeCustomLogo(raw string) string {
 
 func computeNoticeHash(data map[string]any) string {
 	var parts []string
-	for _, key := range []string{"chatgptNotice", "systemNotice", "loginNotice"} {
+	for _, key := range []string{"chatgptNotice", "systemNotice", "loginNotice", "vibeCodeNotice"} {
 		if v := strings.TrimSpace(asString(data[key])); v != "" {
 			parts = append(parts, key+"="+v)
 		}

@@ -674,3 +674,101 @@ func TestEvaluateConcurrentConfirmedEnrichment(t *testing.T) {
 		t.Fatalf("unexpected concurrent enrichment evidence: %+v", res.Evidence)
 	}
 }
+
+func TestParseSubTypeDetailPrecedesLegacyIsChatgptPro(t *testing.T) {
+	f := &mockFetcher{
+		responses: map[string]FetchResponse{
+			"/frontend-api/getConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"backendVersion":"20260822175216","isAuth":true,"payType":"wxpay,alipay"}}`),
+			},
+			"/frontend-api/getLoginConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"theme":"/pastel/","siteLogo":"/pastel/logo.svg","isEnabledWechat":false}}`),
+			},
+			"/frontend-api/getOfficialStatus": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"chatgptStatus":"正常运行","claudeStatus":"正常运行","claudeCodeStatus":"正常运行","grokStatus":"正常运行"}}`),
+			},
+			"/frontend-api/getSubType": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body: []byte(`{"code":1,"data":[` +
+					`{"id":38,"name":"ChatGPT plus 7天","money":15,"validDays":7,"isShow":1,"subType":"chatgpt","isPlus":1,"isChatgptPro":1,"detail":"[{"name":"chatgpt","per":"24h","limit":480,"isMax":0,"isPlus":1}]"},` +
+					`{"id":40,"name":"ChatGPT plus 30天","money":60,"validDays":30,"isShow":1,"subType":"chatgpt","isPlus":1,"isChatgptPro":1,"detail":"[{"name":"chatgpt","per":"24h","limit":480,"isMax":0,"isPlus":1}]"},` +
+					`{"id":187,"name":"ChatGPT Pro 7天套餐","money":45,"validDays":7,"isShow":1,"subType":"chatgpt","isPlus":1,"isChatgptPro":0,"detail":"[{"name":"chatgpt","per":"24h","limit":480,"isPlus":1,"isMax":1}]"},` +
+					`{"id":188,"name":"ChatGPT Pro 30天套餐","money":180,"validDays":30,"isShow":1,"subType":"chatgpt","isPlus":1,"isChatgptPro":0,"detail":"[{"name":"chatgpt","per":"24h","limit":480,"isPlus":1,"isMax":1}]"}` +
+					`]}`),
+			},
+		},
+	}
+
+	res, err := Evaluate(context.Background(), f, "jp.claudexai.com", "https://jp.claudexai.com")
+	if err != nil {
+		t.Fatalf("Evaluate returned error: %v", err)
+	}
+	ev := res.Evidence
+	if ev.ChatGPTProPlanCount != 2 {
+		t.Fatalf("got ChatGPTProPlanCount=%d, want 2", ev.ChatGPTProPlanCount)
+	}
+	if ev.ChatGPTProMinPrice != 45 || ev.ChatGPTProMinDays != 7 {
+		t.Fatalf("got Pro min=%.2f/%dd, want 45/7d", ev.ChatGPTProMinPrice, ev.ChatGPTProMinDays)
+	}
+	if ev.ChatGPTProDailyPrice != 6 || ev.ChatGPTProDailyPlanDays != 30 {
+		t.Fatalf("got Pro daily=%.2f/%dd, want 6.00/30d", ev.ChatGPTProDailyPrice, ev.ChatGPTProDailyPlanDays)
+	}
+	if ev.ChatGPTPlusMinPrice != 15 || ev.ChatGPTPlusMinDays != 7 {
+		t.Fatalf("got Plus min=%.2f/%dd, want 15/7d", ev.ChatGPTPlusMinPrice, ev.ChatGPTPlusMinDays)
+	}
+	if !ev.PaymentOpen {
+		t.Fatalf("expected PaymentOpen=true via payType")
+	}
+}
+
+func TestEvaluate20261215PastelStaticAndConfig(t *testing.T) {
+	f := &mockFetcher{
+		responses: map[string]FetchResponse{
+			"/frontend-api/getConfig": {StatusCode: 401, Kind: KindOK, Body: []byte("auth required")},
+			"/pastel/index.html": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`<!doctype html><head><link rel="icon" href="/pastel/logo.svg" /><script type="module" src="/pastel/assets/sNU6PtH5.js"></script></head>`),
+			},
+			"/frontend-api/getSubType": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":-1,"msg":"认证失败，请登陆"}`),
+			},
+		},
+	}
+
+	res, err := Evaluate(context.Background(), f, "pastel202612.example.com", "https://pastel202612.example.com")
+	if err != nil {
+		t.Fatalf("Evaluate returned error: %v", err)
+	}
+	if res.Verdict != VerdictNeedsReview {
+		t.Fatalf("got verdict %s, want %s", res.Verdict, VerdictNeedsReview)
+	}
+
+	// Also verify 20261215 getConfig OAuth & payment fields.
+	f2 := &mockFetcher{
+		responses: map[string]FetchResponse{
+			"/frontend-api/getConfig": {
+				StatusCode: 200,
+				Kind:       KindOK,
+				Body:       []byte(`{"code":1,"data":{"backendVersion":"20261215175424","siteMenuConfig":"{}","vibeCodeNotice":"这是一段足够长的最新公告文本用于生成公告哈希校验","payType":"alipay","isEnableTelegramLogin":true,"isEnableLinuxDoLogin":true,"isAuth":true}}`),
+			},
+		},
+	}
+	res2, err := Evaluate(context.Background(), f2, "newcfg.example.com", "https://newcfg.example.com")
+	if err != nil {
+		t.Fatalf("Evaluate f2 returned error: %v", err)
+	}
+	if !res2.Evidence.PaymentOpen || res2.Evidence.NoticeHash == "" || len(res2.Evidence.OAuthProviders) != 2 {
+		t.Fatalf("unexpected 20261215 config evidence: payment=%v notice=%q oauth=%v",
+			res2.Evidence.PaymentOpen, res2.Evidence.NoticeHash, res2.Evidence.OAuthProviders)
+	}
+}
