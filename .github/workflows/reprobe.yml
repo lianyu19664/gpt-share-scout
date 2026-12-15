@@ -1,0 +1,181 @@
+name: reprobe
+
+on:
+  workflow_dispatch:
+    inputs:
+      probe_tag:
+        description: 'Target probe release tag to re-probe (e.g. probe-ai-46151799062)'
+        required: true
+        default: 'probe-ai-46151799062'
+        type: string
+      release_tag:
+        description: 'Prober release tag (leave empty for latest v* tag)'
+        required: false
+        default: ''
+        type: string
+      scope:
+        description: 'Which hostnames to re-probe from existing release assets'
+        required: false
+        default: 'confirmed'
+        type: choice
+        options:
+          - confirmed
+          - all_hits
+      extra_domains:
+        description: 'Optional extra comma-separated hostnames to include in re-probe'
+        required: false
+        default: ''
+        type: string
+      concurrency:
+        description: 'Concurrent HTTPS probes'
+        required: false
+        default: '128'
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  reprobe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve prober release tag and download binary
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ -n "$INPUT_TAG" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$(gh release list --limit 50 --json tagName --jq '[.[] | select(.tagName | startswith("v"))][0].tagName')"
+          fi
+          if [[ -z "$tag" || "$tag" == "null" ]]; then
+            echo "No v* release tag found" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          gh release download "$tag" --pattern "prober-linux-amd64" -O prober
+          chmod +x prober
+
+      - name: Re-probe existing domain list and refresh clustered reports
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          REPORT_KEY: ${{ secrets.REPORT_KEY }}
+          PROBE_TAG: ${{ inputs.probe_tag }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          SCOPE: ${{ inputs.scope }}
+          EXTRA_DOMAINS: ${{ inputs.extra_domains }}
+          CONCURRENCY: ${{ inputs.concurrency }}
+        run: |
+          set -euo pipefail
+          WORK_TMP="$(mktemp -d)"
+          trap 'rm -rf "$WORK_TMP"' EXIT
+
+          # Infer batch_id from probe_tag suffix (e.g. probe-ai-46151799062 -> 46151799062)
+          batch_id="${PROBE_TAG##*-}"
+          csv_enc="probe_clustered_${batch_id}.csv.enc"
+          jsonl_enc="probe_results_${batch_id}.jsonl.enc"
+
+          decrypt_file() {
+            local in_file="$1"
+            local out_file="$2"
+            if [[ -n "${REPORT_KEY:-}" ]] && openssl enc -d -aes-256-cbc -pbkdf2 -pass env:REPORT_KEY -in "$in_file" -out "$out_file" 2>/dev/null; then
+              return 0
+            fi
+            if [[ -n "${ARTIFACT_KEY:-}" ]] && openssl enc -d -aes-256-cbc -pbkdf2 -pass env:ARTIFACT_KEY -in "$in_file" -out "$out_file" 2>/dev/null; then
+              return 0
+            fi
+            echo "Failed to decrypt $in_file with REPORT_KEY or ARTIFACT_KEY" >&2
+            return 1
+          }
+
+          if [[ "$SCOPE" == "confirmed" ]]; then
+            gh release download "$PROBE_TAG" --pattern "$csv_enc" --dir "$WORK_TMP"
+            decrypt_file "$WORK_TMP/$csv_enc" "$WORK_TMP/prev_clustered.csv"
+          else
+            gh release download "$PROBE_TAG" --pattern "$jsonl_enc" --dir "$WORK_TMP"
+            decrypt_file "$WORK_TMP/$jsonl_enc" "$WORK_TMP/prev_results.jsonl"
+          fi
+
+          python3 - "$WORK_TMP" "$SCOPE" << 'PY'
+          import csv, json, os, sys
+          work_tmp, scope = sys.argv[1], sys.argv[2]
+          domains = set()
+          if scope == "confirmed":
+              with open(os.path.join(work_tmp, "prev_clustered.csv"), encoding="utf-8-sig", newline="") as f:
+                  for row in csv.DictReader(f):
+                      d = (row.get("域名") or row.get("hostname") or row.get("domain") or "").strip().lower()
+                      if d:
+                          domains.add(d)
+          else:
+              with open(os.path.join(work_tmp, "prev_results.jsonl"), encoding="utf-8", errors="replace") as f:
+                  for line in f:
+                      line = line.strip()
+                      if not line:
+                          continue
+                      try:
+                          obj = json.loads(line)
+                      except Exception:
+                          continue
+                      d = (obj.get("hostname") or "").strip().lower()
+                      if d:
+                          domains.add(d)
+
+          extra = os.environ.get("EXTRA_DOMAINS", "")
+          for tok in extra.replace("\n", ",").split(","):
+              d = tok.strip().lower()
+              if d:
+                  domains.add(d)
+
+          if not domains:
+              raise SystemExit("No domains extracted to re-probe")
+
+          out_path = os.path.join(work_tmp, "reprobe_targets.jsonl")
+          with open(out_path, "w", encoding="utf-8") as out:
+              for d in sorted(domains):
+                  out.write(json.dumps({"hostname": d, "origin": "ct"}) + "\n")
+          print(f"Prepared {len(domains)} unique domains for targeted re-probe ({scope})")
+          PY
+
+          zstd -q -f "$WORK_TMP/reprobe_targets.jsonl" -o "$WORK_TMP/reprobe_targets.jsonl.zst"
+
+          hits_plain="$WORK_TMP/reprobe_hits.jsonl"
+          ./prober run \
+            --input "$WORK_TMP/reprobe_targets.jsonl.zst" \
+            --db "$WORK_TMP/prober.db" \
+            --concurrency "$CONCURRENCY" \
+            --resume=false \
+            --export-out "$hits_plain"
+
+          merged_plain="$WORK_TMP/probe_reprobe_${batch_id}.jsonl"
+          clustered_csv="$WORK_TMP/probe_clustered_${batch_id}.csv"
+          pro_csv="$WORK_TMP/probe_unique_pro_${batch_id}.csv"
+
+          ./prober cluster \
+            --input "$hits_plain" \
+            --out-merged "$merged_plain" \
+            --out-clustered "$clustered_csv" \
+            --out-pro "$pro_csv"
+
+          encrypt_key="${REPORT_KEY:-$ARTIFACT_KEY}"
+          key_label="ARTIFACT_KEY"
+          if [[ -n "${REPORT_KEY:-}" ]]; then
+            key_label="REPORT_KEY"
+          fi
+          export FINAL_ENCRYPT_KEY="$encrypt_key"
+
+          reprobe_enc="probe_reprobe_${batch_id}.jsonl.enc"
+          clustered_enc="probe_clustered_${batch_id}.csv.enc"
+          pro_enc="probe_unique_pro_${batch_id}.csv.enc"
+
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:FINAL_ENCRYPT_KEY -in "$merged_plain" -out "$reprobe_enc"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:FINAL_ENCRYPT_KEY -in "$clustered_csv" -out "$clustered_enc"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:FINAL_ENCRYPT_KEY -in "$pro_csv" -out "$pro_enc"
+
+          gh release upload "$PROBE_TAG" "$reprobe_enc" "$clustered_enc" "$pro_enc" --clobber
+          gh release edit "$PROBE_TAG" --notes "Re-probed confirmed domains with ${RELEASE_TAG} (scope=${SCOPE}). Decrypt ${clustered_enc}, ${pro_enc}, or ${reprobe_enc} with ${key_label}."
