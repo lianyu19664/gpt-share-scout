@@ -34,6 +34,9 @@ func TestReadRecordsDeduplicateClusterAndExport(t *testing.T) {
 		BackendVersion: "20261130110535",
 		EvidenceJSON: mustJSON(t, evaluate.Evidence{
 			SiteName:                "MainAI",
+			PaymentOpen:             true,
+			HasFaka:                 true,
+			FakaURL:                 "https://shop.main.example",
 			ChatGPTTier:             "Pro",
 			ProEvidence:             "car+plan",
 			UsageLevel:              "High",
@@ -120,6 +123,9 @@ func TestReadRecordsDeduplicateClusterAndExport(t *testing.T) {
 	}
 	if !strings.Contains(clusteredBuf.String(), "车池指纹") || !strings.Contains(clusteredBuf.String(), "同源镜像/分销") {
 		t.Fatalf("clustered CSV missing expected clustering fields: %s", clusteredBuf.String())
+	}
+	if !strings.Contains(clusteredBuf.String(), "购买方式") || !strings.Contains(proBuf.String(), "站内支付+外链发卡") || !strings.Contains(proBuf.String(), "https://shop.main.example") {
+		t.Fatalf("missing purchase channel columns in CSV: %s", proBuf.String())
 	}
 	if !strings.Contains(proBuf.String(), "mirror.ai.example") || strings.Contains(proBuf.String(), "plusonly.example") {
 		t.Fatalf("unique Pro CSV unexpected content: %s", proBuf.String())

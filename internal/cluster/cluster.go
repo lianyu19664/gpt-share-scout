@@ -360,7 +360,7 @@ func WriteClusteredCSV(w io.Writer, groups []Group) error {
 	header := []string{
 		"同后端集群", "同源站点数", "集群角色", "同源归因依据", "域名", "访问链接", "站点名称",
 		"分销代理(isProxy)", "ChatGPT实证等级", "Pro核验依据", "使用程度评级", "使用程度得分",
-		"在线Pro车(带真实余量/总Pro车)", "Pro折合最低天价(≤45天)", "Pro最低单笔/天数", "仅Plus最低价/天数",
+		"购买方式", "发卡链接", "在线Pro车(带真实余量/总Pro车)", "Pro折合最低天价(≤45天)", "Pro最低单笔/天数", "仅Plus最低价/天数",
 		"配额窗口示例", "车队总数(在线/无冷却/活跃繁忙)", "高阶余量车(深度研究/生图/Codex)",
 		"ChatGPT增值能力", "独立源站IP", "车池指纹", "套餐库哈希", "公告哈希", "已开通AI产品", "后端版本",
 	}
@@ -388,6 +388,8 @@ func WriteClusteredCSV(w io.Writer, groups []Group) error {
 				proEvidenceCN(ev.ProEvidence),
 				usageLevelCN(ev.UsageLevel),
 				strconv.Itoa(ev.UsageScore),
+				formatPurchaseChannel(ev),
+				dash(ev.FakaURL),
 				formatProCars(ev),
 				formatDailyPrice(ev),
 				formatPriceDays(ev.ChatGPTProMinPrice, ev.ChatGPTProMinDays),
@@ -419,7 +421,7 @@ func WriteUniqueProCSV(w io.Writer, groups []Group) error {
 	}
 	cw := csv.NewWriter(w)
 	header := []string{
-		"同后端集群", "域名", "访问链接", "站点名称", "在线Pro车(带真实余量/总Pro车)",
+		"同后端集群", "域名", "访问链接", "站点名称", "购买方式", "发卡链接", "在线Pro车(带真实余量/总Pro车)",
 		"Pro折合最低天价(≤45天)", "Pro最低单笔/天数", "仅Plus最低价/天数", "配额窗口示例",
 		"车队总数(在线/无冷却/活跃繁忙)", "高阶余量车(深度研究/生图/Codex)", "ChatGPT增值能力",
 		"使用程度评级", "使用程度得分", "Pro核验依据", "同源站点数", "同源备用域名", "已开通AI产品", "后端版本",
@@ -442,6 +444,8 @@ func WriteUniqueProCSV(w io.Writer, groups []Group) error {
 			rep.Raw.Hostname,
 			rep.Raw.Origin,
 			dash(ev.SiteName),
+			formatPurchaseChannel(ev),
+			dash(ev.FakaURL),
 			formatProCars(ev),
 			formatDailyPrice(ev),
 			formatPriceDays(ev.ChatGPTProMinPrice, ev.ChatGPTProMinDays),
@@ -496,6 +500,19 @@ func dash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+func formatPurchaseChannel(ev evaluate.Evidence) string {
+	switch {
+	case ev.PaymentOpen && ev.HasFaka:
+		return "站内支付+外链发卡"
+	case ev.PaymentOpen:
+		return "站内支付"
+	case ev.HasFaka:
+		return "外链发卡"
+	default:
+		return "仅兑换码/未开放"
+	}
 }
 
 func boolCN(v bool) string {
