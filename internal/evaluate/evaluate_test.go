@@ -696,12 +696,7 @@ func TestParseSubTypeDetailPrecedesLegacyIsChatgptPro(t *testing.T) {
 			"/frontend-api/getSubType": {
 				StatusCode: 200,
 				Kind:       KindOK,
-				Body: []byte(`{"code":1,"data":[` +
-					`{"id":38,"name":"ChatGPT plus 7天","money":15,"validDays":7,"isShow":1,"subType":"chatgpt","isPlus":1,"isChatgptPro":1,"detail":"[{"name":"chatgpt","per":"24h","limit":480,"isMax":0,"isPlus":1}]"},` +
-					`{"id":40,"name":"ChatGPT plus 30天","money":60,"validDays":30,"isShow":1,"subType":"chatgpt","isPlus":1,"isChatgptPro":1,"detail":"[{"name":"chatgpt","per":"24h","limit":480,"isMax":0,"isPlus":1}]"},` +
-					`{"id":187,"name":"ChatGPT Pro 7天套餐","money":45,"validDays":7,"isShow":1,"subType":"chatgpt","isPlus":1,"isChatgptPro":0,"detail":"[{"name":"chatgpt","per":"24h","limit":480,"isPlus":1,"isMax":1}]"},` +
-					`{"id":188,"name":"ChatGPT Pro 30天套餐","money":180,"validDays":30,"isShow":1,"subType":"chatgpt","isPlus":1,"isChatgptPro":0,"detail":"[{"name":"chatgpt","per":"24h","limit":480,"isPlus":1,"isMax":1}]"}` +
-					`]}`),
+				Body: []byte(`{"code": 1, "data": [{"id": 38, "name": "ChatGPT plus 7天", "money": 15, "validDays": 7, "isShow": 1, "subType": "chatgpt", "isPlus": 1, "isChatgptPro": 1, "detail": "[{\"name\": \"chatgpt\", \"per\": \"24h\", \"limit\": 480, \"isMax\": 0, \"isPlus\": 1}]"}, {"id": 40, "name": "ChatGPT plus 30天", "money": 60, "validDays": 30, "isShow": 1, "subType": "chatgpt", "isPlus": 1, "isChatgptPro": 1, "detail": "[{\"name\": \"chatgpt\", \"per\": \"24h\", \"limit\": 480, \"isMax\": 0, \"isPlus\": 1}]"}, {"id": 187, "name": "ChatGPT Pro 7天套餐", "money": 45, "validDays": 7, "isShow": 1, "subType": "chatgpt", "isPlus": 1, "isChatgptPro": 0, "detail": "[{\"name\": \"chatgpt\", \"per\": \"24h\", \"limit\": 480, \"isPlus\": 1, \"isMax\": 1}]"}, {"id": 188, "name": "ChatGPT Pro 30天套餐", "money": 180, "validDays": 30, "isShow": 1, "subType": "chatgpt", "isPlus": 1, "isChatgptPro": 0, "detail": "[{\"name\": \"chatgpt\", \"per\": \"24h\", \"limit\": 480, \"isPlus\": 1, \"isMax\": 1}]"}]}`),
 			},
 		},
 	}
