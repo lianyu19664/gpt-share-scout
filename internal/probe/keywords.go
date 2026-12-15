@@ -23,16 +23,23 @@ var DefaultAIKeywordSubstrings = []string{
 	"gongxiang", "pinche", "hezu",
 }
 
-// DefaultAIExactTokens contains short tokens matched only on exact label/hyphen
-// token boundaries (e.g. "ai.example.com", "my-ai.com", "foo.ai") so common
-// unrelated words like "mail", "china", or "daily" are never false-matched.
+// DefaultAIExactTokens contains short/generic tokens matched only on exact
+// label/hyphen token boundaries (e.g. "ai.example.com", "my-ai.com", "foo.ai",
+// "yun.shirtai.cn", "pro.example.com") so common unrelated words like "mail",
+// "china", "daily", "product", or "network" are never false-matched.
 var DefaultAIExactTokens = map[string]struct{}{
-	"ai":   {},
-	"oai":  {},
-	"xai":  {},
-	"chat": {},
-	"bot":  {},
-	"poe":  {},
+	"ai":       {},
+	"oai":      {},
+	"xai":      {},
+	"chat":     {},
+	"bot":      {},
+	"poe":      {},
+	"yun":      {},
+	"plus":     {},
+	"pro":      {},
+	"business": {},
+	"free":     {},
+	"work":     {},
 }
 
 // KeywordMatcher filters hostnames using either the built-in AI whitelist

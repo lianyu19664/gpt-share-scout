@@ -185,6 +185,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_KEY: ${{ secrets.ARTIFACT_KEY }}
+          REPORT_KEY: ${{ secrets.REPORT_KEY }}
           BATCH_TAG: ${{ inputs.batch_tag }}
           PROBE_TAG: ${{ needs.plan.outputs.probe_tag }}
           PROBE_RESULT: ${{ needs.probe.result }}
@@ -212,15 +213,21 @@ jobs:
           out_enc="probe_results_${batch_id}.jsonl.enc"
           clustered_enc="probe_clustered_${batch_id}.csv.enc"
           pro_enc="probe_unique_pro_${batch_id}.csv.enc"
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$merged_plain" -out "$out_enc"
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$clustered_csv" -out "$clustered_enc"
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:ARTIFACT_KEY -in "$pro_csv" -out "$pro_enc"
+          encrypt_key="${REPORT_KEY:-$ARTIFACT_KEY}"
+          key_label="ARTIFACT_KEY"
+          if [[ -n "${REPORT_KEY:-}" ]]; then
+            key_label="REPORT_KEY"
+          fi
+          export FINAL_ENCRYPT_KEY="$encrypt_key"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:FINAL_ENCRYPT_KEY -in "$merged_plain" -out "$out_enc"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:FINAL_ENCRYPT_KEY -in "$clustered_csv" -out "$clustered_enc"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:FINAL_ENCRYPT_KEY -in "$pro_csv" -out "$pro_enc"
           gh release upload "$PROBE_TAG" "$out_enc" "$clustered_enc" "$pro_enc" --clobber
           if [[ "${PROBE_RESULT}" == "success" ]]; then
             for asset in "${enc_assets[@]}"; do
               gh release delete-asset "$PROBE_TAG" "$asset" --yes || true
             done
-            gh release edit "$PROBE_TAG" --prerelease=false --notes "Completed cloud probe for ${BATCH_TAG}. Decrypt ${out_enc}, ${clustered_enc}, or ${pro_enc} with ARTIFACT_KEY."
+            gh release edit "$PROBE_TAG" --prerelease=false --notes "Completed cloud probe for ${BATCH_TAG}. Decrypt ${out_enc}, ${clustered_enc}, or ${pro_enc} with ${key_label}."
           else
             gh release edit "$PROBE_TAG" --prerelease=true --notes "Partial cloud probe for ${BATCH_TAG} (probe=${PROBE_RESULT}); intermediate hit shards preserved for resume."
           fi

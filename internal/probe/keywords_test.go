@@ -25,6 +25,14 @@ func TestKeywordMatcherAIWhitelist(t *testing.T) {
 		"laike.demo.com",
 		"fuclaude.example.com",
 		"xai.example.com",
+		"yun.example.cn",
+		"my-yun.com",
+		"plus.example.com",
+		"pro.example.com",
+		"my-pro.cn",
+		"business.example.com",
+		"free.example.com",
+		"work.example.com",
 	}
 	for _, host := range shouldMatch {
 		if !m.Match(host) {
@@ -40,6 +48,11 @@ func TestKeywordMatcherAIWhitelist(t *testing.T) {
 		"train.station.org",
 		"www.google.com",
 		"blog.mywebsite.org",
+		"product.example.org",
+		"project-demo.com",
+		"network.example.com",
+		"freedom.example.org",
+		"plush-toy.com",
 	}
 	for _, host := range shouldSkip {
 		if m.Match(host) {
