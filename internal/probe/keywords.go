@@ -7,26 +7,45 @@ import (
 // DefaultAIKeywordSubstrings contains high-signal AI, LLM, and GPT-share
 // ecosystem terms matched as substrings inside normalized hostnames.
 var DefaultAIKeywordSubstrings = []string{
-	// GPT / OpenAI / share-panel ecosystem
+	// GPT / OpenAI / share-panel / relay ecosystem
 	"gpt", "chatgpt", "openai", "oaifree", "pandora", "fuclaude", "laike",
 	"xyhelper", "shareai", "aishare", "nextchat", "oneapi", "newapi",
 	"lobechat", "fastgpt", "openwebui", "litellm", "dify", "coze",
 	"codex", "sharegpt", "openchat",
-	// Major LLM & AI models / platforms
+	"librechat", "chatnio", "chathub", "chatbox", "onehub", "voapi",
+	"veloera", "rixapi", "subapi",
+	// Major LLM & AI models / platforms / aliases
 	"claude", "anthropic", "gemini", "deepseek", "grok", "mistral", "llama",
 	"perplexity", "copilot", "midjourney", "sora", "runway", "suno", "udio",
 	"cursor", "windsurf", "ollama", "vllm", "openrouter", "siliconflow",
 	"kimi", "moonshot", "qwen", "tongyi", "wenxin", "yiyan", "zhipu",
 	"chatglm", "baichuan", "minimax", "doubao", "ernie", "deepmind",
 	"manus", "notebooklm", "hunyuan", "kling", "jimeng", "hailuo", "trae", "qoder",
+	"sonnet", "opus", "haiku", "gemi", "groq", "cohere", "cerebras",
+	"togetherai", "civitai", "ideogram", "recraft", "elevenlabs",
+	"stepfun", "lingyi", "tiangong", "yuanbao", "lovable", "tabnine",
 	// Compound AI / sharing / proxy terms
 	"aichat", "chatai", "aigc", "aibot", "aihub", "aipro", "aiplus",
 	"aicloud", "aiapi", "llm", "chatbot", "agent", "neural",
 	"askai", "useai", "myai", "vipai", "proai", "plusai", "superai",
 	"smartai", "magicai", "fastai", "easyai", "allai", "oneai",
-	// Chinese pinyin sharing / mirror / relay terms
+	"aibox", "ailab", "aistudio", "aitools", "aitool", "aiteam", "aiwork",
+	"aifree", "aivip", "aimax", "aiultra", "aicar", "aiyun", "aimirror",
+	"aicode", "aidev", "aiweb", "aiapp", "aiflow", "aispace", "aiverse",
+	"aiworld", "aizone", "ailink", "ainode", "aigate", "aiproxy",
+	"aistore", "aishop", "aifaka", "aihezu", "aipinche",
+	"goai", "getai", "tryai", "buyai", "topai", "bestai", "coolai",
+	"hotai", "newai", "nowai", "nextai", "metaai", "loveai", "starai",
+	"skyai", "cloudai", "freeai", "teamai", "workai", "codeai", "devai",
+	"hubai", "labai", "boxai", "flowai", "linkai", "nodeai", "proxyai",
+	"mirrorai", "pinai", "yunai",
+	// Chinese pinyin sharing / mirror / card / academic terms
 	"gongxiang", "pinche", "hezu", "jingxiang", "faka", "chedui",
 	"shangche", "kaiche", "zhongzhuan", "suanli", "zhushou", "zhineng", "duihua",
+	"kami", "gouka", "tika", "daichong", "hegou", "chepiao", "chewei",
+	"zhuanche", "gongche", "pinhao", "gongyi", "zhilian", "juhe",
+	"xueshu", "keyan", "lunwen", "shengtu", "mianfei",
+	"zhixiang", "zhiyun", "zhinao", "xinglian", "xinghuo",
 }
 
 // DefaultAIExactTokens contains short/generic tokens matched only on exact
@@ -34,7 +53,7 @@ var DefaultAIKeywordSubstrings = []string{
 // "yun.example.cn", "pro.example.com") so common unrelated words like "mail",
 // "china", "daily", "product", or "network" are never false-matched.
 // Non-".ai" TLD labels are excluded from exact token matching to avoid sweeping
-// entire TLDs like ".pro" or ".work".
+// entire TLDs like ".pro", ".work", or ".cc".
 var DefaultAIExactTokens = map[string]struct{}{
 	"ai":       {},
 	"oai":      {},
@@ -61,6 +80,23 @@ var DefaultAIExactTokens = map[string]struct{}{
 	"ask":      {},
 	"o1":       {},
 	"o3":       {},
+	"o4":       {},
+	"r1":       {},
+	"v3":       {},
+	"mj":       {},
+	"glm":      {},
+	"pool":     {},
+	"fleet":    {},
+	"relay":    {},
+	"pin":      {},
+	"zu":       {},
+	"lab":      {},
+	"panel":    {},
+	"proxy":    {},
+	"hub":      {},
+	"studio":   {},
+	"cc":       {},
+	"ds":       {},
 }
 
 type acNode struct {
