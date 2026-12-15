@@ -11,22 +11,30 @@ var DefaultAIKeywordSubstrings = []string{
 	"gpt", "chatgpt", "openai", "oaifree", "pandora", "fuclaude", "laike",
 	"xyhelper", "shareai", "aishare", "nextchat", "oneapi", "newapi",
 	"lobechat", "fastgpt", "openwebui", "litellm", "dify", "coze",
+	"codex", "sharegpt", "openchat",
 	// Major LLM & AI models / platforms
 	"claude", "anthropic", "gemini", "deepseek", "grok", "mistral", "llama",
 	"perplexity", "copilot", "midjourney", "sora", "runway", "suno", "udio",
 	"cursor", "windsurf", "ollama", "vllm", "openrouter", "siliconflow",
 	"kimi", "moonshot", "qwen", "tongyi", "wenxin", "yiyan", "zhipu",
 	"chatglm", "baichuan", "minimax", "doubao", "ernie", "deepmind",
+	"manus", "notebooklm", "hunyuan", "kling", "jimeng", "hailuo", "trae", "qoder",
 	// Compound AI / sharing / proxy terms
 	"aichat", "chatai", "aigc", "aibot", "aihub", "aipro", "aiplus",
 	"aicloud", "aiapi", "llm", "chatbot", "agent", "neural",
-	"gongxiang", "pinche", "hezu",
+	"askai", "useai", "myai", "vipai", "proai", "plusai", "superai",
+	"smartai", "magicai", "fastai", "easyai", "allai", "oneai",
+	// Chinese pinyin sharing / mirror / relay terms
+	"gongxiang", "pinche", "hezu", "jingxiang", "faka", "chedui",
+	"shangche", "kaiche", "zhongzhuan", "suanli", "zhushou", "zhineng", "duihua",
 }
 
 // DefaultAIExactTokens contains short/generic tokens matched only on exact
 // label/hyphen token boundaries (e.g. "ai.example.com", "my-ai.com", "foo.ai",
-// "yun.shirtai.cn", "pro.example.com") so common unrelated words like "mail",
+// "yun.example.cn", "pro.example.com") so common unrelated words like "mail",
 // "china", "daily", "product", or "network" are never false-matched.
+// Non-".ai" TLD labels are excluded from exact token matching to avoid sweeping
+// entire TLDs like ".pro" or ".work".
 var DefaultAIExactTokens = map[string]struct{}{
 	"ai":       {},
 	"oai":      {},
@@ -40,6 +48,19 @@ var DefaultAIExactTokens = map[string]struct{}{
 	"business": {},
 	"free":     {},
 	"work":     {},
+	"share":    {},
+	"team":     {},
+	"mirror":   {},
+	"car":      {},
+	"cars":     {},
+	"max":      {},
+	"ultra":    {},
+	"vip":      {},
+	"ka":       {},
+	"che":      {},
+	"ask":      {},
+	"o1":       {},
+	"o3":       {},
 }
 
 // KeywordMatcher filters hostnames using either the built-in AI whitelist
@@ -107,7 +128,12 @@ func (m *KeywordMatcher) Match(hostname string) bool {
 		}
 	}
 	if len(m.exactTokens) > 0 {
-		for _, label := range strings.Split(h, ".") {
+		labels := strings.Split(h, ".")
+		limit := len(labels)
+		if limit > 1 && labels[limit-1] != "ai" {
+			limit--
+		}
+		for _, label := range labels[:limit] {
 			if _, ok := m.exactTokens[label]; ok {
 				return true
 			}
